@@ -14,10 +14,12 @@ from app.services.expense_splitter import (
     CalculatedSplit,
     SplitInput,
     SplitType,
+    ValidatedSplitInputs,
     calculate_equal_splits,
     calculate_exact_splits,
     calculate_expense_splits,
     calculate_percentage_splits,
+    validate_split_inputs,
 )
 from app.services.group_service import (
     add_group_member,
@@ -31,6 +33,7 @@ __all__ = [
     "CalculatedSplit",
     "SplitInput",
     "SplitType",
+    "ValidatedSplitInputs",
     "add_group_member",
     "calculate_equal_splits",
     "calculate_exact_splits",
@@ -48,4 +51,5 @@ __all__ = [
     "remove_group_member",
     "require_group_admin",
     "require_group_member",
+    "validate_split_inputs",
 ]

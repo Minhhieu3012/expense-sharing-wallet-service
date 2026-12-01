@@ -168,17 +168,28 @@ def validate_split_inputs(
 def _select_remainder_recipient_index(
     user_ids: Sequence[uuid.UUID],
     created_by_user_id: uuid.UUID,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> int:
-    """BR-02: Cộng phần chênh lệch số lẻ cho người tạo khoản chi (fallback về phần tử đầu nếu người tạo không tham gia)."""
+    """BR-02: Chọn người nhận phần dư lẻ theo thứ tự ưu tiên tất định:
+
+    1. Người tạo khoản chi (created_by_user_id) nếu có mặt trong danh sách chia.
+    2. Người trả tiền (paid_by_user_id) nếu được truyền và có mặt trong danh sách chia.
+    3. Người đầu tiên theo thứ tự sắp xếp cố định user_id (không phụ thuộc thứ tự mảng đầu vào).
+    """
     for idx, uid in enumerate(user_ids):
         if uid == created_by_user_id:
             return idx
-    return 0
+    if paid_by_user_id is not None:
+        for idx, uid in enumerate(user_ids):
+            if uid == paid_by_user_id:
+                return idx
+    return min(range(len(user_ids)), key=lambda i: user_ids[i])
 
 
 def _calculate_equal_validated(
     validated: ValidatedSplitInputs,
     created_by_user_id: uuid.UUID,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> list[CalculatedSplit]:
     user_ids = [item.user_id for item in validated.splits]
     # Quy đổi chính xác sang đơn vị 0.01 (số nguyên) rồi dùng divmod để tránh hoàn toàn
@@ -191,7 +202,11 @@ def _calculate_equal_validated(
         TWO_DECIMAL_PLACES
     )
 
-    recipient_idx = _select_remainder_recipient_index(user_ids, created_by_user_id)
+    recipient_idx = _select_remainder_recipient_index(
+        user_ids,
+        created_by_user_id,
+        paid_by_user_id,
+    )
 
     results: list[CalculatedSplit] = []
     for idx, uid in enumerate(user_ids):
@@ -245,6 +260,7 @@ def _calculate_exact_validated(
 def _calculate_percentage_validated(
     validated: ValidatedSplitInputs,
     created_by_user_id: uuid.UUID,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> list[CalculatedSplit]:
     user_ids: list[uuid.UUID] = []
     normalized_percentages: list[Decimal] = []
@@ -272,7 +288,7 @@ def _calculate_percentage_validated(
         )
 
     # Làm tròn xuống từng phần chia để phần dư luôn >= 0.00 (tránh phát sinh số tiền âm)
-    # rồi cộng phần dư cho người tạo khoản chi (BR-02).
+    # rồi cộng phần dư theo cùng quy tắc BR-02 như chế độ EQUAL.
     raw_amounts: list[Decimal] = []
     allocated_sum = ZERO_AMOUNT
     for pct in normalized_percentages:
@@ -284,7 +300,11 @@ def _calculate_percentage_validated(
         allocated_sum += share
 
     remainder = (validated.total_amount - allocated_sum).quantize(TWO_DECIMAL_PLACES)
-    recipient_idx = _select_remainder_recipient_index(user_ids, created_by_user_id)
+    recipient_idx = _select_remainder_recipient_index(
+        user_ids,
+        created_by_user_id,
+        paid_by_user_id,
+    )
 
     results: list[CalculatedSplit] = []
     for idx, (uid, pct, share) in enumerate(
@@ -305,13 +325,19 @@ def calculate_equal_splits(
     total_amount: Decimal,
     participant_ids: Sequence[uuid.UUID],
     created_by_user_id: uuid.UUID,
+    *,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> list[CalculatedSplit]:
-    """Chia đều tổng số tiền (EQUAL) và dồn phần dư lẻ cho người tạo khoản chi (BR-02)."""
+    """Chia đều tổng số tiền (EQUAL) và dồn phần dư lẻ theo BR-02 (creator -> payer -> min user_id)."""
     validated = validate_split_inputs(
         total_amount=total_amount,
         splits=[SplitInput(user_id=uid) for uid in participant_ids],
     )
-    return _calculate_equal_validated(validated, created_by_user_id)
+    return _calculate_equal_validated(
+        validated,
+        created_by_user_id,
+        paid_by_user_id,
+    )
 
 
 def calculate_exact_splits(
@@ -327,10 +353,16 @@ def calculate_percentage_splits(
     total_amount: Decimal,
     splits: Sequence[SplitInput],
     created_by_user_id: uuid.UUID,
+    *,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> list[CalculatedSplit]:
-    """Chia theo tỷ lệ phần trăm (PERCENTAGE), tổng bắt buộc đúng 100.00% (BR-03) và dồn lẻ theo BR-02."""
+    """Chia theo tỷ lệ phần trăm (PERCENTAGE), tổng bắt buộc đúng 100.00% (BR-03) và bù dư theo BR-02."""
     validated = validate_split_inputs(total_amount=total_amount, splits=splits)
-    return _calculate_percentage_validated(validated, created_by_user_id)
+    return _calculate_percentage_validated(
+        validated,
+        created_by_user_id,
+        paid_by_user_id,
+    )
 
 
 def calculate_expense_splits(
@@ -339,6 +371,7 @@ def calculate_expense_splits(
     split_type: SplitType | str,
     splits: Sequence[SplitInput],
     created_by_user_id: uuid.UUID,
+    paid_by_user_id: uuid.UUID | None = None,
 ) -> list[CalculatedSplit]:
     """Hàm điều phối tính toán chia tiền thống nhất cho cả 3 chế độ EQUAL, EXACT, PERCENTAGE."""
     try:
@@ -354,10 +387,18 @@ def calculate_expense_splits(
     validated = validate_split_inputs(total_amount=total_amount, splits=splits)
 
     if resolved_type is SplitType.EQUAL:
-        return _calculate_equal_validated(validated, created_by_user_id)
+        return _calculate_equal_validated(
+            validated,
+            created_by_user_id,
+            paid_by_user_id,
+        )
     if resolved_type is SplitType.EXACT:
         return _calculate_exact_validated(validated)
-    return _calculate_percentage_validated(validated, created_by_user_id)
+    return _calculate_percentage_validated(
+        validated,
+        created_by_user_id,
+        paid_by_user_id,
+    )
 
 
 __all__ = [

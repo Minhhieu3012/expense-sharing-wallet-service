@@ -87,22 +87,62 @@ def test_equal_split_assigns_remainder_to_creator_per_br02() -> None:
     assert sum((s.amount for s in result), Decimal("0.00")) == Decimal("100000.00")
 
 
-def test_equal_split_two_cent_remainder_and_creator_not_in_participants() -> None:
-    # 200.00 / 3 = 66.66 dư 0.02; người tạo (creator) không nằm trong danh sách chia -> dồn về người đầu tiên
-    u1, u2, u3, creator = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+def test_equal_split_fallback_priority_payer_then_smallest_sorted_user_id() -> None:
+    # Dùng các UUID cố định không theo thứ tự tăng dần để kiểm chứng tính tất định
+    u_high = uuid.UUID("ffffffff-0000-4000-8000-000000000003")
+    u_mid = uuid.UUID("88888888-0000-4000-8000-000000000002")
+    u_low = uuid.UUID("11111111-0000-4000-8000-000000000001")
+    outsider_creator = uuid.UUID("00000000-0000-4000-8000-000000000099")
+    outsider_payer = uuid.UUID("00000000-0000-4000-8000-000000000088")
 
-    result = calculate_equal_splits(
+    # Fallback 1: creator không tham gia nhưng paid_by_user_id (u_mid) có mặt -> cộng dư 0.02 cho u_mid
+    res_payer = calculate_equal_splits(
         total_amount=Decimal("200.00"),
-        participant_ids=[u1, u2, u3],
-        created_by_user_id=creator,
+        participant_ids=[u_high, u_mid, u_low],
+        created_by_user_id=outsider_creator,
+        paid_by_user_id=u_mid,
     )
-
-    assert result == [
-        CalculatedSplit(user_id=u1, amount=Decimal("66.68"), percentage=None),
-        CalculatedSplit(user_id=u2, amount=Decimal("66.66"), percentage=None),
-        CalculatedSplit(user_id=u3, amount=Decimal("66.66"), percentage=None),
+    assert res_payer == [
+        CalculatedSplit(user_id=u_high, amount=Decimal("66.66"), percentage=None),
+        CalculatedSplit(user_id=u_mid, amount=Decimal("66.68"), percentage=None),
+        CalculatedSplit(user_id=u_low, amount=Decimal("66.66"), percentage=None),
     ]
-    assert sum((s.amount for s in result), Decimal("0.00")) == Decimal("200.00")
+    assert sum((s.amount for s in res_payer), Decimal("0.00")) == Decimal("200.00")
+
+    # Fallback 2: cả creator lẫn paid_by_user_id đều không tham gia -> chọn người có user_id nhỏ nhất (u_low),
+    # bất kể thứ tự truyền mảng [u_high, u_mid, u_low]
+    res_sorted = calculate_equal_splits(
+        total_amount=Decimal("200.00"),
+        participant_ids=[u_high, u_mid, u_low],
+        created_by_user_id=outsider_creator,
+        paid_by_user_id=outsider_payer,
+    )
+    assert res_sorted == [
+        CalculatedSplit(user_id=u_high, amount=Decimal("66.66"), percentage=None),
+        CalculatedSplit(user_id=u_mid, amount=Decimal("66.66"), percentage=None),
+        CalculatedSplit(user_id=u_low, amount=Decimal("66.68"), percentage=None),
+    ]
+    assert sum((s.amount for s in res_sorted), Decimal("0.00")) == Decimal("200.00")
+
+    # Kiểm chứng cùng quy tắc dự phòng cho chế độ PERCENTAGE (100.01 chia 50%/50%)
+    res_pct_payer = calculate_expense_splits(
+        total_amount=Decimal("100.01"),
+        split_type=SplitType.PERCENTAGE,
+        splits=[
+            SplitInput(user_id=u_high, percentage=Decimal("50.00")),
+            SplitInput(user_id=u_low, percentage=Decimal("50.00")),
+        ],
+        created_by_user_id=outsider_creator,
+        paid_by_user_id=u_high,
+    )
+    assert res_pct_payer == [
+        CalculatedSplit(
+            user_id=u_high, amount=Decimal("50.01"), percentage=Decimal("50.00")
+        ),
+        CalculatedSplit(
+            user_id=u_low, amount=Decimal("50.00"), percentage=Decimal("50.00")
+        ),
+    ]
 
 
 def test_equal_split_tiny_one_cent_bill_keeps_all_shares_non_negative() -> None:

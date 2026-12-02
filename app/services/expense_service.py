@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import logging
 import uuid
+from datetime import datetime, timezone
 
+from redis import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -24,14 +28,60 @@ from app.services.expense_splitter import (
     calculate_expense_splits,
 )
 
+logger = logging.getLogger(__name__)
+
+
+def build_monthly_analytics_cache_key(
+    group_id: uuid.UUID,
+    year: int,
+    month: int,
+) -> str:
+    """Sinh khóa cache Redis thống kê chi tiêu theo tháng chuẩn: analytics:group:{group_id}:{year}-{month}."""
+    return f"analytics:group:{group_id}:{year:04d}-{month:02d}"
+
+
+def invalidate_monthly_analytics_cache(
+    redis_client: Redis | None,
+    *,
+    group_id: uuid.UUID,
+    expense_date: datetime,
+) -> str | None:
+    """Xóa khóa cache thống kê tháng tương ứng trên Redis ngay sau khi PostgreSQL commit thành công."""
+    if redis_client is None:
+        return None
+
+    utc_date = (
+        expense_date.replace(tzinfo=timezone.utc)
+        if expense_date.tzinfo is None
+        else expense_date.astimezone(timezone.utc)
+    )
+    cache_key = build_monthly_analytics_cache_key(
+        group_id,
+        utc_date.year,
+        utc_date.month,
+    )
+    try:
+        redis_client.delete(cache_key)
+    except RedisError:
+        # Giao dịch DB đã commit bền vững; ghi log cảnh báo để tránh trả 500
+        # khiến client retry tạo trùng khoản chi bất biến (BR-07).
+        logger.exception(
+            "Không thể xóa khóa cache thống kê Redis '%s' sau khi tạo khoản chi.",
+            cache_key,
+        )
+    return cache_key
+
 
 def create_expense(
     db: Session,
     group_id: uuid.UUID,
     created_by_user_id: uuid.UUID,
     payload: ExpenseCreateRequest,
+    redis_client: Redis | None = None,
 ) -> ExpenseResponse:
-    """Tạo khoản chi mới và toàn bộ bản ghi expense_splits trong một Database Transaction duy nhất."""
+    """Tạo khoản chi mới và toàn bộ bản ghi expense_splits trong một Database Transaction duy nhất,
+    sau đó xóa khóa cache thống kê tháng tương ứng trên Redis (BR-07, NFR-08).
+    """
     # 1. Xác minh nhóm tồn tại (404) và người gọi đang là thành viên của nhóm (403 - chống IDOR).
     require_group_member(db, group_id, created_by_user_id)
 
@@ -123,6 +173,13 @@ def create_expense(
         db.rollback()
         raise
 
+    # 6. Cache Invalidation: chỉ xóa cache trên Redis SAU KHI PostgreSQL commit thành công.
+    invalidate_monthly_analytics_cache(
+        redis_client,
+        group_id=group_id,
+        expense_date=expense.expense_date,
+    )
+
     return ExpenseResponse(
         id=expense.id,
         group_id=expense.group_id,
@@ -150,4 +207,8 @@ def create_expense(
     )
 
 
-__all__ = ["create_expense"]
+__all__ = [
+    "build_monthly_analytics_cache_key",
+    "create_expense",
+    "invalidate_monthly_analytics_cache",
+]

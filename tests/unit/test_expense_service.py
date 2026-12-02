@@ -3,6 +3,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from redis.exceptions import RedisError
 
 from app.core.exceptions import (
     BadRequestException,
@@ -14,7 +15,10 @@ from app.models.expense import Expense, ExpenseSplit
 from app.models.group import GroupMember
 from app.schemas.expense import ExpenseCreateRequest, ExpenseSplitItemRequest
 from app.schemas.group import GroupRole
-from app.services.expense_service import create_expense
+from app.services.expense_service import (
+    build_monthly_analytics_cache_key,
+    create_expense,
+)
 from app.services.expense_splitter import SplitType
 
 
@@ -250,3 +254,78 @@ def test_create_expense_propagates_splitter_error_and_rolls_back_on_db_failure()
     with pytest.raises(RuntimeError, match="Simulated DB commit failure"):
         create_expense(db_fail, group_id, u1, valid_payload)
     db_fail.rollback.assert_called_once()
+
+
+def test_create_expense_invalidates_redis_analytics_key_only_after_commit() -> None:
+    group_id = uuid.uuid4()
+    u1, u2 = uuid.uuid4(), uuid.uuid4()
+    membership = GroupMember(group_id=group_id, user_id=u1, role=GroupRole.ADMIN.value)
+    category = Category(id=1, code="FOOD", name="Ăn uống")
+
+    # Case 1: Commit thành công -> xóa đúng khóa analytics:group:{group_id}:{year}-{month} (theo UTC)
+    # 2026-02-01T02:00:00+07:00 == 2026-01-31T19:00:00Z -> tháng UTC là 2026-01
+    db_ok = MagicMock()
+    db_ok.scalar.side_effect = [membership, category]
+    db_ok.execute.return_value.all.return_value = [(u1, "A"), (u2, "B")]
+    mock_redis_ok = MagicMock()
+
+    payload_utc_boundary = ExpenseCreateRequest(
+        title="Chi tiêu cuối tháng UTC",
+        total_amount="200000.00",  # type: ignore[arg-type]
+        paid_by_user_id=u1,
+        category_id=1,
+        expense_date="2026-02-01T02:00:00+07:00",  # type: ignore[arg-type]
+        split_type=SplitType.EQUAL,
+        splits=[
+            ExpenseSplitItemRequest(user_id=u1),
+            ExpenseSplitItemRequest(user_id=u2),
+        ],
+    )
+
+    create_expense(
+        db_ok,
+        group_id,
+        u1,
+        payload_utc_boundary,
+        redis_client=mock_redis_ok,
+    )
+
+    expected_key = build_monthly_analytics_cache_key(group_id, 2026, 1)
+    assert expected_key == f"analytics:group:{group_id}:2026-01"
+    mock_redis_ok.delete.assert_called_once_with(expected_key)
+
+    # Case 2: Commit thất bại -> rollback và TUYỆT ĐỐI KHÔNG xóa cache Redis
+    db_fail = MagicMock()
+    db_fail.scalar.side_effect = [membership, category]
+    db_fail.execute.return_value.all.return_value = [(u1, "A"), (u2, "B")]
+    db_fail.commit.side_effect = RuntimeError("DB failure")
+    mock_redis_fail = MagicMock()
+
+    with pytest.raises(RuntimeError, match="DB failure"):
+        create_expense(
+            db_fail,
+            group_id,
+            u1,
+            payload_utc_boundary,
+            redis_client=mock_redis_fail,
+        )
+
+    db_fail.rollback.assert_called_once()
+    mock_redis_fail.delete.assert_not_called()
+
+    # Case 3: DB đã commit nhưng Redis gặp lỗi mạng -> ghi log và vẫn trả thành công (không trả 500)
+    db_redis_down = MagicMock()
+    db_redis_down.scalar.side_effect = [membership, category]
+    db_redis_down.execute.return_value.all.return_value = [(u1, "A"), (u2, "B")]
+    mock_redis_down = MagicMock()
+    mock_redis_down.delete.side_effect = RedisError("Redis connection refused")
+
+    res = create_expense(
+        db_redis_down,
+        group_id,
+        u1,
+        payload_utc_boundary,
+        redis_client=mock_redis_down,
+    )
+    assert res.total_amount == Decimal("200000.00")
+    mock_redis_down.delete.assert_called_once_with(expected_key)

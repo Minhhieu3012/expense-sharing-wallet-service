@@ -10,7 +10,11 @@ from app.services.category_service import (
     is_etag_match,
     list_categories_with_etag,
 )
-from app.services.expense_service import create_expense
+from app.services.expense_service import (
+    build_monthly_analytics_cache_key,
+    create_expense,
+    invalidate_monthly_analytics_cache,
+)
 from app.services.expense_splitter import (
     CalculatedSplit,
     SplitInput,
@@ -36,6 +40,7 @@ __all__ = [
     "SplitType",
     "ValidatedSplitInputs",
     "add_group_member",
+    "build_monthly_analytics_cache_key",
     "calculate_equal_splits",
     "calculate_exact_splits",
     "calculate_expense_splits",
@@ -45,6 +50,7 @@ __all__ = [
     "generate_categories_etag",
     "get_group_membership",
     "get_member_unsettled_pairwise_debts",
+    "invalidate_monthly_analytics_cache",
     "is_etag_match",
     "list_categories_with_etag",
     "login_user",

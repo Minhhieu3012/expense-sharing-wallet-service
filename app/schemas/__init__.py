@@ -10,6 +10,14 @@ from app.schemas.auth import (
 )
 from app.schemas.category import CategoryListResponse, CategoryResponse
 from app.schemas.common import MoneyDecimal, UTCDatetime
+from app.schemas.expense import (
+    ExpenseCategoryResponse,
+    ExpenseCreateRequest,
+    ExpensePaidByResponse,
+    ExpenseResponse,
+    ExpenseSplitItemRequest,
+    ExpenseSplitResponse,
+)
 from app.schemas.group import (
     GroupCreateRequest,
     GroupMemberAddRequest,
@@ -21,6 +29,12 @@ from app.schemas.group import (
 __all__ = [
     "CategoryListResponse",
     "CategoryResponse",
+    "ExpenseCategoryResponse",
+    "ExpenseCreateRequest",
+    "ExpensePaidByResponse",
+    "ExpenseResponse",
+    "ExpenseSplitItemRequest",
+    "ExpenseSplitResponse",
     "GroupCreateRequest",
     "GroupMemberAddRequest",
     "GroupMemberResponse",

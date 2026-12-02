@@ -13,8 +13,8 @@ from pydantic import (
     field_validator,
 )
 
+from app.core.enums import SplitType
 from app.schemas.common import MoneyDecimal, UTCDatetime
-from app.services.expense_splitter import SplitType
 
 if TYPE_CHECKING:
     from app.models.expense import Expense, ExpenseSplit

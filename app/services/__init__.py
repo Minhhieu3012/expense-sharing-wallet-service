@@ -10,6 +10,7 @@ from app.services.category_service import (
     is_etag_match,
     list_categories_with_etag,
 )
+from app.services.expense_service import create_expense
 from app.services.expense_splitter import (
     CalculatedSplit,
     SplitInput,
@@ -39,6 +40,7 @@ __all__ = [
     "calculate_exact_splits",
     "calculate_expense_splits",
     "calculate_percentage_splits",
+    "create_expense",
     "create_group",
     "generate_categories_etag",
     "get_group_membership",

@@ -4,21 +4,13 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
-from enum import StrEnum
 
+from app.core.enums import SplitType
 from app.core.exceptions import BadRequestException
 
 TWO_DECIMAL_PLACES = Decimal("0.01")
 ZERO_AMOUNT = Decimal("0.00")
 HUNDRED_PERCENT = Decimal("100.00")
-
-
-class SplitType(StrEnum):
-    """3 chế độ chia tiền của hệ thống (khớp chk_expenses_split_type)."""
-
-    EQUAL = "EQUAL"
-    EXACT = "EXACT"
-    PERCENTAGE = "PERCENTAGE"
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,9 +1,11 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
 from redis.exceptions import RedisError
+from sqlalchemy.dialects import postgresql
 
 from app.core.exceptions import (
     BadRequestException,
@@ -13,11 +15,13 @@ from app.core.exceptions import (
 from app.models.category import Category
 from app.models.expense import Expense, ExpenseSplit
 from app.models.group import GroupMember
+from app.models.user import User
 from app.schemas.expense import ExpenseCreateRequest, ExpenseSplitItemRequest
 from app.schemas.group import GroupRole
 from app.services.expense_service import (
     build_monthly_analytics_cache_key,
     create_expense,
+    list_group_expenses,
 )
 from app.services.expense_splitter import SplitType
 
@@ -329,3 +333,246 @@ def test_create_expense_invalidates_redis_analytics_key_only_after_commit() -> N
     )
     assert res.total_amount == Decimal("200000.00")
     mock_redis_down.delete.assert_called_once_with(expected_key)
+
+
+def _compile_pg_sql(stmt: object) -> str:
+    return str(
+        stmt.compile(  # type: ignore[attr-defined]
+            dialect=postgresql.dialect(),
+            compile_kwargs={"literal_binds": False},
+        )
+    )
+
+
+def test_list_group_expenses_rejects_outsider_403_and_missing_group_404() -> None:
+    group_id = uuid.uuid4()
+    outsider_id = uuid.uuid4()
+
+    db_outsider = MagicMock()
+    db_outsider.scalar.side_effect = [None, group_id]
+    with pytest.raises(ForbiddenException) as exc_403:
+        list_group_expenses(db_outsider, group_id, outsider_id)
+    assert exc_403.value.status_code == 403
+    assert exc_403.value.code == "GROUP_ACCESS_DENIED"
+    db_outsider.scalars.assert_not_called()
+
+    db_missing = MagicMock()
+    db_missing.scalar.side_effect = [None, None]
+    with pytest.raises(NotFoundException) as exc_404:
+        list_group_expenses(db_missing, group_id, outsider_id)
+    assert exc_404.value.status_code == 404
+    assert exc_404.value.code == "GROUP_NOT_FOUND"
+    db_missing.scalars.assert_not_called()
+
+
+def test_list_group_expenses_rejects_invalid_date_range_and_pagination() -> None:
+    group_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    membership = GroupMember(
+        group_id=group_id, user_id=user_id, role=GroupRole.MEMBER.value
+    )
+
+    # from_date (10:00Z) > to_date (15:00+07:00 == 08:00Z) -> 400 INVALID_DATE_RANGE
+    db_bad_range = MagicMock()
+    db_bad_range.scalar.return_value = membership
+    with pytest.raises(BadRequestException) as exc_range:
+        list_group_expenses(
+            db_bad_range,
+            group_id,
+            user_id,
+            from_date=datetime(2026, 11, 18, 10, 0, 0, tzinfo=timezone.utc),
+            to_date=datetime(2026, 11, 18, 15, 0, 0, tzinfo=timezone(timedelta(hours=7))),
+        )
+    assert exc_range.value.status_code == 400
+    assert exc_range.value.code == "INVALID_DATE_RANGE"
+    assert exc_range.value.details == {
+        "from_date": "2026-11-18T10:00:00Z",
+        "to_date": "2026-11-18T08:00:00Z",
+    }
+    db_bad_range.scalars.assert_not_called()
+
+    # Tham số phân trang ngoài biên -> 400 INVALID_PAGINATION
+    for bad_page, bad_limit in ((0, 20), (1, 0), (1, 101)):
+        db_bad_page = MagicMock()
+        db_bad_page.scalar.return_value = membership
+        with pytest.raises(BadRequestException) as exc_page:
+            list_group_expenses(
+                db_bad_page,
+                group_id,
+                user_id,
+                page=bad_page,
+                limit=bad_limit,
+            )
+        assert exc_page.value.status_code == 400
+        assert exc_page.value.code == "INVALID_PAGINATION"
+
+
+def test_list_group_expenses_applies_dynamic_filters_sorting_pagination_and_eager_loading() -> None:
+    group_id = uuid.uuid4()
+    u1_id = uuid.uuid4()
+    u2_id = uuid.uuid4()
+    expense_id = uuid.uuid4()
+    membership = GroupMember(
+        group_id=group_id, user_id=u1_id, role=GroupRole.MEMBER.value
+    )
+
+    user_1 = User(
+        id=u1_id,
+        email="a@example.com",
+        password_hash="hidden-hash-1",
+        full_name="Nguyễn Văn A",
+    )
+    user_2 = User(
+        id=u2_id,
+        email="b@example.com",
+        password_hash="hidden-hash-2",
+        full_name="Trần Thị B",
+    )
+    category = Category(id=1, code="FOOD", name="Ăn uống")
+
+    expense_orm = Expense(
+        id=expense_id,
+        group_id=group_id,
+        paid_by_user_id=u1_id,
+        created_by_user_id=u1_id,
+        category_id=1,
+        title="Ăn tối lẩu gà lá é",
+        total_amount=Decimal("200000.00"),
+        split_type="EQUAL",
+        expense_date=datetime(2026, 11, 18, 19, 30, 0, tzinfo=timezone.utc),
+    )
+    expense_orm.paid_by = user_1
+    expense_orm.category = category
+    split_1 = ExpenseSplit(
+        expense_id=expense_id,
+        user_id=u1_id,
+        amount=Decimal("100000.00"),
+        percentage=None,
+    )
+    split_1.user = user_1
+    split_2 = ExpenseSplit(
+        expense_id=expense_id,
+        user_id=u2_id,
+        amount=Decimal("100000.00"),
+        percentage=None,
+    )
+    split_2.user = user_2
+    expense_orm.splits = [split_1, split_2]
+
+    db = MagicMock()
+    # Call 1: require_group_member -> membership; Call 2: count_stmt -> 25
+    db.scalar.side_effect = [membership, 25]
+    db.scalars.return_value.all.return_value = [expense_orm]
+
+    from_dt = datetime(2026, 11, 1, 0, 0, 0)  # naive -> tự chuẩn hóa UTC
+    to_dt = datetime(2026, 11, 30, 23, 59, 59, tzinfo=timezone.utc)
+
+    result = list_group_expenses(
+        db,
+        group_id,
+        u1_id,
+        user_id=u1_id,
+        category_id=1,
+        from_date=from_dt,
+        to_date=to_dt,
+        page=2,
+        limit=10,
+    )
+
+    # Kiểm tra SQL COUNT áp dụng đủ bộ lọc động
+    count_stmt = db.scalar.call_args_list[1].args[0]
+    count_sql = _compile_pg_sql(count_stmt)
+    assert "count(expenses.id)" in count_sql
+    assert "expenses.group_id =" in count_sql
+    assert "expenses.paid_by_user_id =" in count_sql
+    assert "expenses.category_id =" in count_sql
+    assert "expenses.expense_date >=" in count_sql
+    assert "expenses.expense_date <=" in count_sql
+
+    # Kiểm tra SQL SELECT áp dụng joinedload + selectinload + ORDER BY expense_date DESC + LIMIT/OFFSET
+    data_stmt = db.scalars.call_args.args[0]
+    data_sql = _compile_pg_sql(data_stmt)
+    assert "LEFT OUTER JOIN users" in data_sql
+    assert "LEFT OUTER JOIN categories" in data_sql
+    assert "ORDER BY expenses.expense_date DESC" in data_sql
+    assert "LIMIT" in data_sql
+    assert "OFFSET" in data_sql
+
+    # Kiểm tra đủ chiến lược Eager Loading:
+    # joinedload(paid_by), joinedload(category), selectinload(splits).joinedload(user)
+    loader_strategies = {
+        str(bound.path): bound.strategy
+        for opt in data_stmt._with_options
+        for bound in opt.context
+    }
+    assert any(
+        "Expense.paid_by" in path and strategy == (("lazy", "joined"),)
+        for path, strategy in loader_strategies.items()
+    )
+    assert any(
+        "Expense.category" in path and strategy == (("lazy", "joined"),)
+        for path, strategy in loader_strategies.items()
+    )
+    assert any(
+        path.endswith("Expense.splits -> Mapper[ExpenseSplit(expense_splits)]]")
+        and strategy == (("lazy", "selectin"),)
+        for path, strategy in loader_strategies.items()
+    )
+    assert any(
+        "Expense.splits" in path
+        and "ExpenseSplit.user" in path
+        and strategy == (("lazy", "joined"),)
+        for path, strategy in loader_strategies.items()
+    )
+
+    # Kiểm tra response mapping & metadata phân trang
+    dumped = result.model_dump(mode="json")
+    assert dumped["meta"] == {
+        "page": 2,
+        "limit": 10,
+        "total_items": 25,
+        "total_pages": 3,
+    }
+    assert len(dumped["items"]) == 1
+    assert dumped["items"][0]["id"] == str(expense_id)
+    assert dumped["items"][0]["total_amount"] == "200000.00"
+    assert dumped["items"][0]["paid_by"] == {"id": str(u1_id), "full_name": "Nguyễn Văn A"}
+    assert dumped["items"][0]["category"] == {"id": 1, "name": "Ăn uống"}
+    assert [s["full_name"] for s in dumped["items"][0]["splits"]] == [
+        "Nguyễn Văn A",
+        "Trần Thị B",
+    ]
+
+
+def test_list_group_expenses_short_circuits_when_empty_or_page_out_of_range() -> None:
+    group_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    membership = GroupMember(
+        group_id=group_id, user_id=user_id, role=GroupRole.ADMIN.value
+    )
+
+    # Case 1: total_items == 0 -> bỏ qua truy vấn SELECT danh sách
+    db_empty = MagicMock()
+    db_empty.scalar.side_effect = [membership, 0]
+    res_empty = list_group_expenses(db_empty, group_id, user_id, page=1, limit=20)
+    assert res_empty.items == []
+    assert res_empty.meta.model_dump() == {
+        "page": 1,
+        "limit": 20,
+        "total_items": 0,
+        "total_pages": 0,
+    }
+    db_empty.scalars.assert_not_called()
+
+    # Case 2: offset >= total_items (page=3, limit=10, total_items=15) -> trả items rỗng & giữ đúng meta
+    db_past_end = MagicMock()
+    db_past_end.scalar.side_effect = [membership, 15]
+    res_past = list_group_expenses(db_past_end, group_id, user_id, page=3, limit=10)
+    assert res_past.items == []
+    assert res_past.meta.model_dump() == {
+        "page": 3,
+        "limit": 10,
+        "total_items": 15,
+        "total_pages": 2,
+    }
+    db_past_end.scalars.assert_not_called()

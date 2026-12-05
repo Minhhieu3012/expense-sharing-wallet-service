@@ -6,17 +6,24 @@ from datetime import datetime, timezone
 
 from redis import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.exceptions import BadRequestException, NotFoundException
 from app.models.category import Category
 from app.models.expense import Expense, ExpenseSplit
 from app.models.group import GroupMember
 from app.models.user import User
+from app.schemas.common import (
+    DEFAULT_LIMIT,
+    DEFAULT_PAGE,
+    MAX_LIMIT,
+    format_utc_datetime,
+)
 from app.schemas.expense import (
     ExpenseCategoryResponse,
     ExpenseCreateRequest,
+    ExpenseListResponse,
     ExpensePaidByResponse,
     ExpenseResponse,
     ExpenseSplitResponse,
@@ -207,8 +214,108 @@ def create_expense(
     )
 
 
+def _normalize_filter_datetime(value: datetime) -> datetime:
+    """Chuẩn hóa mốc thời gian lọc (from_date/to_date) về múi giờ UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def list_group_expenses(
+    db: Session,
+    group_id: uuid.UUID,
+    current_user_id: uuid.UUID,
+    *,
+    user_id: uuid.UUID | None = None,
+    category_id: int | None = None,
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    page: int = DEFAULT_PAGE,
+    limit: int = DEFAULT_LIMIT,
+) -> ExpenseListResponse:
+    """Truy vấn danh sách khoản chi của nhóm theo bộ lọc động, có phân trang và Eager Loading chống N+1 (FR-07, FR-08)."""
+    # 1. Kiểm tra nhóm tồn tại (404) và current_user là thành viên nhóm (403 - chống IDOR).
+    require_group_member(db, group_id, current_user_id)
+
+    # 2. Kiểm tra hợp lệ tham số phân trang và khoảng thời gian lọc.
+    if page < 1 or limit < 1 or limit > MAX_LIMIT:
+        raise BadRequestException(
+            message=f"Tham số phân trang không hợp lệ (page >= 1, 1 <= limit <= {MAX_LIMIT}).",
+            code="INVALID_PAGINATION",
+            details={"page": page, "limit": limit, "max_limit": MAX_LIMIT},
+        )
+
+    normalized_from_date = (
+        _normalize_filter_datetime(from_date) if from_date is not None else None
+    )
+    normalized_to_date = (
+        _normalize_filter_datetime(to_date) if to_date is not None else None
+    )
+    if (
+        normalized_from_date is not None
+        and normalized_to_date is not None
+        and normalized_from_date > normalized_to_date
+    ):
+        raise BadRequestException(
+            message="Thời điểm bắt đầu (from_date) không được lớn hơn thời điểm kết thúc (to_date).",
+            code="INVALID_DATE_RANGE",
+            details={
+                "from_date": format_utc_datetime(normalized_from_date),
+                "to_date": format_utc_datetime(normalized_to_date),
+            },
+        )
+
+    # 3. Xây dựng điều kiện lọc động dùng chung cho cả truy vấn COUNT và SELECT.
+    filters = [Expense.group_id == group_id]
+    if user_id is not None:
+        filters.append(Expense.paid_by_user_id == user_id)
+    if category_id is not None:
+        filters.append(Expense.category_id == category_id)
+    if normalized_from_date is not None:
+        filters.append(Expense.expense_date >= normalized_from_date)
+    if normalized_to_date is not None:
+        filters.append(Expense.expense_date <= normalized_to_date)
+
+    # 4. Đếm tổng số bản ghi khớp bộ lọc để tính chính xác total_pages.
+    count_stmt = select(func.count(Expense.id)).where(*filters)
+    total_items = int(db.scalar(count_stmt) or 0)
+
+    offset = (page - 1) * limit
+    if total_items == 0 or offset >= total_items:
+        return ExpenseListResponse.from_orm_expenses(
+            [],
+            page=page,
+            limit=limit,
+            total_items=total_items,
+        )
+
+    # 5. Eager Loading (joinedload N:1 + selectinload 1:N kèm joinedload user) để triệt tiêu N+1 Problem.
+    # Sắp xếp giảm dần theo expense_date để tận dụng trực tiếp Composite Index idx_expenses_group_date.
+    stmt = (
+        select(Expense)
+        .where(*filters)
+        .options(
+            joinedload(Expense.paid_by),
+            joinedload(Expense.category),
+            selectinload(Expense.splits).joinedload(ExpenseSplit.user),
+        )
+        .order_by(Expense.expense_date.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    expenses = list(db.scalars(stmt).all())
+
+    return ExpenseListResponse.from_orm_expenses(
+        expenses,
+        page=page,
+        limit=limit,
+        total_items=total_items,
+    )
+
+
 __all__ = [
     "build_monthly_analytics_cache_key",
     "create_expense",
     "invalidate_monthly_analytics_cache",
+    "list_group_expenses",
 ]

@@ -9,10 +9,19 @@ from app.schemas.auth import (
     WalletSummaryResponse,
 )
 from app.schemas.category import CategoryListResponse, CategoryResponse
-from app.schemas.common import MoneyDecimal, UTCDatetime
+from app.schemas.common import (
+    DEFAULT_LIMIT,
+    DEFAULT_PAGE,
+    MAX_LIMIT,
+    MoneyDecimal,
+    PaginatedResponse,
+    PaginationMeta,
+    UTCDatetime,
+)
 from app.schemas.expense import (
     ExpenseCategoryResponse,
     ExpenseCreateRequest,
+    ExpenseListResponse,
     ExpensePaidByResponse,
     ExpenseResponse,
     ExpenseSplitItemRequest,
@@ -29,8 +38,11 @@ from app.schemas.group import (
 __all__ = [
     "CategoryListResponse",
     "CategoryResponse",
+    "DEFAULT_LIMIT",
+    "DEFAULT_PAGE",
     "ExpenseCategoryResponse",
     "ExpenseCreateRequest",
+    "ExpenseListResponse",
     "ExpensePaidByResponse",
     "ExpenseResponse",
     "ExpenseSplitItemRequest",
@@ -42,7 +54,10 @@ __all__ = [
     "GroupRole",
     "LoginRequest",
     "LoginResponse",
+    "MAX_LIMIT",
     "MoneyDecimal",
+    "PaginatedResponse",
+    "PaginationMeta",
     "RefreshTokenRequest",
     "RefreshTokenResponse",
     "RegisterRequest",

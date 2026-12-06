@@ -494,7 +494,10 @@ def test_list_group_expenses_applies_dynamic_filters_sorting_pagination_and_eage
     data_sql = _compile_pg_sql(data_stmt)
     assert "LEFT OUTER JOIN users" in data_sql
     assert "LEFT OUTER JOIN categories" in data_sql
-    assert "ORDER BY expenses.expense_date DESC" in data_sql
+    assert (
+        "ORDER BY expenses.expense_date DESC, expenses.created_at DESC, expenses.id DESC"
+        in data_sql
+    )
     assert "LIMIT" in data_sql
     assert "OFFSET" in data_sql
 

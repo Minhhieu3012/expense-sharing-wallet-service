@@ -319,7 +319,10 @@ def test_get_expenses_eliminates_n_plus_1_with_constant_sql_query_count(
     assert "FROM expenses" in statements_for_limit_20[3]
     assert "LEFT OUTER JOIN users" in statements_for_limit_20[3]
     assert "LEFT OUTER JOIN categories" in statements_for_limit_20[3]
-    assert "ORDER BY expenses.expense_date DESC" in statements_for_limit_20[3]
+    assert (
+        "ORDER BY expenses.expense_date DESC, expenses.created_at DESC, expenses.id DESC"
+        in statements_for_limit_20[3]
+    )
     assert "FROM expense_splits" in statements_for_limit_20[4]
     assert "LEFT OUTER JOIN users" in statements_for_limit_20[4]
     assert "IN (" in statements_for_limit_20[4]
@@ -1009,3 +1012,83 @@ def test_no_n_plus_1_with_filters_pagination_and_empty_short_circuit(
         )
     assert res_400.status_code == 400
     assert not any("FROM expenses" in s for s in executed_400)
+
+
+def test_sorting_tiebreaker_created_at_desc_and_id_desc_prevents_page_drift(
+    expense_list_test_env: tuple[TestClient, Engine],
+) -> None:
+    """Khi nhiều khoản chi trùng mốc expense_date (và thậm chí trùng created_at),
+    thứ tự phụ created_at DESC, id DESC đảm bảo phân trang ổn định, không nhảy hay trùng dòng.
+    """
+    client, engine = expense_list_test_env
+    alice = _register_and_login(client, prefix="tie.alice", full_name="Nguyễn Văn A")
+    grp_res = client.post(
+        "/api/v1/groups",
+        json={"name": "Nhóm kiểm chứng tie-breaker", "currency": "VND"},
+        headers=alice["headers"],
+    )
+    assert grp_res.status_code == 201
+    group_id = uuid.UUID(grp_res.json()["id"])
+
+    same_expense_date = datetime(2026, 11, 18, 12, 0, 0, tzinfo=timezone.utc)
+    t_older = datetime(2026, 11, 18, 12, 0, 1, tzinfo=timezone.utc)
+    t_newer = datetime(2026, 11, 18, 12, 0, 5, tzinfo=timezone.utc)
+
+    # 4 UUID cố định để kiểm chứng thứ tự id DESC khi cùng expense_date & cùng created_at
+    id_low = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    id_mid = uuid.UUID("00000000-0000-4000-8000-000000000002")
+    id_high = uuid.UUID("00000000-0000-4000-8000-000000000003")
+    id_newest = uuid.UUID("00000000-0000-4000-8000-000000000004")
+
+    with Session(engine) as session:
+        cat_id = session.scalar(select(Category.id).order_by(Category.id.asc()))
+        assert cat_id is not None
+
+        specs = [
+            (id_low, "Cùng giờ - created_at cũ - id nhỏ", t_older),
+            (id_high, "Cùng giờ - created_at cũ - id lớn", t_older),
+            (id_mid, "Cùng giờ - created_at mới - id giữa", t_newer),
+            (id_newest, "Cùng giờ - created_at mới - id lớn nhất", t_newer),
+        ]
+        for exp_id, title, created_at in specs:
+            session.add(
+                Expense(
+                    id=exp_id,
+                    group_id=group_id,
+                    paid_by_user_id=uuid.UUID(alice["id"]),
+                    created_by_user_id=uuid.UUID(alice["id"]),
+                    category_id=cat_id,
+                    title=title,
+                    total_amount=Decimal("50000.00"),
+                    split_type="EQUAL",
+                    expense_date=same_expense_date,
+                    created_at=created_at,
+                    updated_at=created_at,
+                )
+            )
+            session.flush()
+            session.add(
+                ExpenseSplit(
+                    id=uuid.uuid4(),
+                    expense_id=exp_id,
+                    user_id=uuid.UUID(alice["id"]),
+                    amount=Decimal("50000.00"),
+                    percentage=None,
+                )
+            )
+        session.commit()
+
+    # Thứ tự kỳ vọng chặt chẽ theo (expense_date DESC, created_at DESC, id DESC)
+    expected_ids = [str(id_newest), str(id_mid), str(id_high), str(id_low)]
+
+    # Phân trang limit=2 (trang 1 và trang 2) -> không nhảy dòng, không trùng lặp
+    page_1 = _list_expenses(client, str(group_id), alice["headers"], page=1, limit=2)
+    page_2 = _list_expenses(client, str(group_id), alice["headers"], page=2, limit=2)
+    assert page_1.status_code == 200
+    assert page_2.status_code == 200
+
+    p1_ids = [item["id"] for item in page_1.json()["items"]]
+    p2_ids = [item["id"] for item in page_2.json()["items"]]
+    assert p1_ids == expected_ids[:2]
+    assert p2_ids == expected_ids[2:]
+    assert p1_ids + p2_ids == expected_ids

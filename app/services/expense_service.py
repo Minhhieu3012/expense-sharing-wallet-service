@@ -290,7 +290,8 @@ def list_group_expenses(
         )
 
     # 5. Eager Loading (joinedload N:1 + selectinload 1:N kèm joinedload user) để triệt tiêu N+1 Problem.
-    # Sắp xếp giảm dần theo expense_date để tận dụng trực tiếp Composite Index idx_expenses_group_date.
+    # Sắp xếp giảm dần theo expense_date (khớp idx_expenses_group_date) kèm tie-breaker created_at DESC, id DESC
+    # để đảm bảo thứ tự phân trang ổn định, không nhảy hay trùng bản ghi khi nhiều khoản chi cùng mốc thời gian.
     stmt = (
         select(Expense)
         .where(*filters)
@@ -299,7 +300,11 @@ def list_group_expenses(
             joinedload(Expense.category),
             selectinload(Expense.splits).joinedload(ExpenseSplit.user),
         )
-        .order_by(Expense.expense_date.desc())
+        .order_by(
+            Expense.expense_date.desc(),
+            Expense.created_at.desc(),
+            Expense.id.desc(),
+        )
         .limit(limit)
         .offset(offset)
     )

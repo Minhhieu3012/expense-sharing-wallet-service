@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated
+from typing import Annotated, Generic, Self, TypeVar
 
-from pydantic import EmailStr, PlainSerializer, WithJsonSchema
+from pydantic import BaseModel, EmailStr, Field, PlainSerializer, WithJsonSchema
 
 TWO_DECIMAL_PLACES = Decimal("0.01")
+DEFAULT_PAGE = 1
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 100
+
+ItemT = TypeVar("ItemT")
 
 
 def strip_email_whitespace(value: object) -> object:
@@ -65,8 +70,70 @@ UTCDatetime = Annotated[
     ),
 ]
 
+
+class PaginationMeta(BaseModel):
+    """Metadata phân trang thống nhất theo hợp đồng API (mục 1 - Pagination)."""
+
+    page: int = Field(..., ge=1, examples=[1])
+    limit: int = Field(..., ge=1, le=MAX_LIMIT, examples=[20])
+    total_items: int = Field(..., ge=0, examples=[250])
+    total_pages: int = Field(..., ge=0, examples=[13])
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        page: int,
+        limit: int,
+        total_items: int,
+    ) -> PaginationMeta:
+        """Khởi tạo PaginationMeta và tự động tính total_pages bằng phép chia trần số nguyên."""
+        total_pages = (
+            (total_items + limit - 1) // limit
+            if total_items > 0 and limit > 0
+            else 0
+        )
+        return cls(
+            page=page,
+            limit=limit,
+            total_items=total_items,
+            total_pages=total_pages,
+        )
+
+
+class PaginatedResponse(BaseModel, Generic[ItemT]):
+    """Schema bao bọc phản hồi danh sách phân trang dùng chung: {'items': [...], 'meta': {...}}."""
+
+    items: list[ItemT]
+    meta: PaginationMeta
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        items: list[ItemT],
+        page: int,
+        limit: int,
+        total_items: int,
+    ) -> Self:
+        """Khởi tạo phản hồi phân trang kèm tự động tính toán metadata phân trang."""
+        return cls(
+            items=items,
+            meta=PaginationMeta.build(
+                page=page,
+                limit=limit,
+                total_items=total_items,
+            ),
+        )
+
+
 __all__ = [
+    "DEFAULT_LIMIT",
+    "DEFAULT_PAGE",
+    "MAX_LIMIT",
     "MoneyDecimal",
+    "PaginatedResponse",
+    "PaginationMeta",
     "UTCDatetime",
     "format_money",
     "format_utc_datetime",

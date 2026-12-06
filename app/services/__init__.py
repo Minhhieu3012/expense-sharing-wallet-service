@@ -14,6 +14,7 @@ from app.services.expense_service import (
     build_monthly_analytics_cache_key,
     create_expense,
     invalidate_monthly_analytics_cache,
+    list_group_expenses,
 )
 from app.services.expense_splitter import (
     CalculatedSplit,
@@ -53,6 +54,7 @@ __all__ = [
     "invalidate_monthly_analytics_cache",
     "is_etag_match",
     "list_categories_with_etag",
+    "list_group_expenses",
     "login_user",
     "refresh_access_token",
     "register_user",

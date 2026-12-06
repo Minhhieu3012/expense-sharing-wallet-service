@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Annotated
@@ -14,7 +15,7 @@ from pydantic import (
 )
 
 from app.core.enums import SplitType
-from app.schemas.common import MoneyDecimal, UTCDatetime
+from app.schemas.common import MoneyDecimal, PaginatedResponse, UTCDatetime
 
 if TYPE_CHECKING:
     from app.models.expense import Expense, ExpenseSplit
@@ -225,9 +226,31 @@ class ExpenseResponse(BaseModel):
         )
 
 
+class ExpenseListResponse(PaginatedResponse[ExpenseResponse]):
+    """Schema phản hồi 200 OK cho danh sách khoản chi có phân trang (GET /api/v1/groups/{group_id}/expenses)."""
+
+    @classmethod
+    def from_orm_expenses(
+        cls,
+        expenses: Sequence[Expense],
+        *,
+        page: int,
+        limit: int,
+        total_items: int,
+    ) -> ExpenseListResponse:
+        """Ánh xạ danh sách ORM Expense đã eager-load cùng thông tin phân trang sang phản hồi chuẩn."""
+        return cls.create(
+            items=[ExpenseResponse.from_orm_expense(expense) for expense in expenses],
+            page=page,
+            limit=limit,
+            total_items=total_items,
+        )
+
+
 __all__ = [
     "ExpenseCategoryResponse",
     "ExpenseCreateRequest",
+    "ExpenseListResponse",
     "ExpensePaidByResponse",
     "ExpenseResponse",
     "ExpenseSplitItemRequest",

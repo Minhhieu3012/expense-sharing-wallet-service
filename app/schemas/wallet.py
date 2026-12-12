@@ -54,6 +54,13 @@ class WalletTopUpRequest(BaseModel):
             raise ValueError("Số tiền nạp phải được truyền dưới dạng chuỗi thập phân.")
         return value
 
+    @field_validator("amount")
+    @classmethod
+    def validate_amount_decimal_places(cls, value: Decimal) -> Decimal:
+        if value.as_tuple().exponent < -2:
+            raise ValueError("Số tiền nạp chỉ được có tối đa 2 chữ số thập phân.")
+        return value
+
 
 class WalletTopUpResponse(WalletResponse):
     """Thông tin ví sau khi nạp tiền kèm mã giao dịch sổ cái."""

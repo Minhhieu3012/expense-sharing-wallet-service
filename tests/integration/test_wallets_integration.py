@@ -2,12 +2,15 @@ import os
 import subprocess
 import sys
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -150,21 +153,74 @@ def test_top_ups_persist_a_continuous_ledger_chain(
     assert response.json()["balance"] == "210.30"
 
 
+def test_concurrent_top_ups_wait_for_the_wallet_lock_and_preserve_the_chain(
+    wallet_client: TestClient, wallet_engine: Engine, wallet_users: tuple[Wallet, Wallet]
+) -> None:
+    wallet, _ = wallet_users
+    headers = _auth(wallet)
+    lock_attempts = Barrier(3)
+
+    def wait_for_both_lock_queries(_conn, _cursor, statement, _params, _context, _executemany) -> None:
+        if "FOR UPDATE" in statement and "FROM wallets" in statement:
+            lock_attempts.wait(timeout=10)
+
+    def deposit(amount: str) -> Response:
+        return wallet_client.post(f"{WALLETS_URL}/top-up", headers=headers, json={"amount": amount})
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with Session(wallet_engine) as blocker:
+                blocker.scalar(select(Wallet.id).where(Wallet.id == wallet.id).with_for_update())
+                event.listen(wallet_engine, "before_cursor_execute", wait_for_both_lock_queries)
+                requests = [pool.submit(deposit, amount) for amount in ("10.25", "20.35")]
+                lock_attempts.wait(timeout=10)
+                assert not any(request.done() for request in requests)
+                blocker.rollback()
+            responses = [request.result(timeout=10) for request in requests]
+    finally:
+        if event.contains(wallet_engine, "before_cursor_execute", wait_for_both_lock_queries):
+            event.remove(wallet_engine, "before_cursor_execute", wait_for_both_lock_queries)
+
+    assert [response.status_code for response in responses] == [200, 200]
+    rows = sorted(_ledger_rows(wallet_engine, wallet.id), key=lambda row: row.balance_before)
+    assert len(rows) == 2
+    first, second = rows
+    assert {first.amount, second.amount} == {Decimal("10.25"), Decimal("20.35")}
+    assert first.balance_before == Decimal("0.00")
+    assert first.balance_after == second.balance_before
+    assert second.balance_after == Decimal("30.60")
+    with Session(wallet_engine) as db:
+        assert db.get(Wallet, wallet.id).balance == second.balance_after
+
+
+def test_top_up_accepts_the_maximum_numeric_amount(
+    wallet_client: TestClient, wallet_users: tuple[Wallet, Wallet]
+) -> None:
+    wallet, _ = wallet_users
+    amount = "9999999999999.99"
+    response = wallet_client.post(
+        f"{WALLETS_URL}/top-up", headers=_auth(wallet), json={"amount": amount}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["balance"] == amount
+
+
 def test_wallet_ledger_filters_paginates_and_excludes_other_wallets(
     wallet_client: TestClient, wallet_engine: Engine, wallet_users: tuple[Wallet, Wallet]
 ) -> None:
     wallet, other_wallet = wallet_users
     oldest = datetime(2026, 11, 1, tzinfo=timezone.utc)
     kinds = ("DEPOSIT", "SETTLEMENT_OUT", "DEPOSIT", "SETTLEMENT_IN", "DEPOSIT")
+    entry_ids = sorted(uuid4() for _ in kinds)
     rows = [
         LedgerTransaction(
-            id=uuid4(),
+            id=entry_ids[index],
             wallet_id=wallet.id,
             transaction_type=kind,
             amount=Decimal("1.25"),
             balance_before=before,
             balance_after=after,
-            created_at=oldest + timedelta(minutes=index),
+            created_at=oldest + timedelta(minutes=min(index, 2)),
         )
         for index, (kind, (before, after)) in enumerate(
             zip(kinds, ((0, "1.25"), ("1.25", 0), (0, "1.25"), ("1.25", "2.50"), ("2.50", "3.75")))
@@ -191,12 +247,12 @@ def test_wallet_ledger_filters_paginates_and_excludes_other_wallets(
     assert response.json()["meta"] == {"page": 1, "limit": 20, "total_items": 5, "total_pages": 1}
     assert [item["id"] for item in response.json()["items"]] == [str(row.id) for row in reversed(rows)]
 
-    for page, expected_rows in ((1, [rows[4], rows[2]]), (2, [rows[0]]), (3, [])):
+    for page, expected_rows in ((1, [rows[4]]), (2, [rows[2]]), (3, [rows[0]]), (4, [])):
         response = wallet_client.get(
-            url, headers=headers, params={"transaction_type": "DEPOSIT", "page": page, "limit": 2}
+            url, headers=headers, params={"transaction_type": "DEPOSIT", "page": page, "limit": 1}
         )
         assert response.status_code == 200, response.text
-        assert response.json()["meta"] == {"page": page, "limit": 2, "total_items": 3, "total_pages": 2}
+        assert response.json()["meta"] == {"page": page, "limit": 1, "total_items": 3, "total_pages": 3}
         assert [item["id"] for item in response.json()["items"]] == [str(row.id) for row in expected_rows]
         for item, row in zip(response.json()["items"], expected_rows):
             assert item["transaction_type"] == "DEPOSIT"
@@ -210,7 +266,9 @@ def test_wallet_ledger_filters_paginates_and_excludes_other_wallets(
         assert [item["id"] for item in response.json()["items"]] == [str(rows[index].id)]
 
 
-@pytest.mark.parametrize("amount", ["0.00", "-0.01", "abc", "1.001", 1.25])
+@pytest.mark.parametrize(
+    "amount", ["0.00", "-0.01", "abc", "1.001", "1.230", "10000000000000.00", 1.25]
+)
 def test_top_up_rejects_invalid_amount_without_writing(
     amount: object,
     wallet_client: TestClient,

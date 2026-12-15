@@ -7,6 +7,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.schemas.common import (
+    MoneyDecimal,
     UTCDatetime,
     normalize_email,
     strip_email_whitespace,
@@ -104,8 +105,33 @@ class GroupMemberResponse(BaseModel):
     joined_at: UTCDatetime
 
 
+class GroupDebtUserResponse(BaseModel):
+    """Thông tin người dùng trong một khoản nợ của nhóm."""
+
+    id: uuid.UUID
+    full_name: str
+
+
+class GroupDebtResponse(BaseModel):
+    """Số tiền người gửi còn nợ người nhận."""
+
+    from_user: GroupDebtUserResponse
+    to_user: GroupDebtUserResponse
+    amount: MoneyDecimal
+
+
+class GroupBalancesResponse(BaseModel):
+    """Danh sách công nợ tay đôi còn lại trong nhóm."""
+
+    group_id: uuid.UUID
+    debts: list[GroupDebtResponse]
+
+
 __all__ = [
+    "GroupBalancesResponse",
     "GroupCreateRequest",
+    "GroupDebtResponse",
+    "GroupDebtUserResponse",
     "GroupMemberAddRequest",
     "GroupMemberResponse",
     "GroupResponse",

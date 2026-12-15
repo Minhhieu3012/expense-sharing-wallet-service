@@ -27,6 +27,7 @@ from app.services.expense_splitter import (
     calculate_percentage_splits,
     validate_split_inputs,
 )
+from app.services.group_balances_service import calculate_pairwise_net_debts, get_group_balances
 from app.services.group_service import (
     add_group_member,
     create_group,
@@ -46,10 +47,12 @@ __all__ = [
     "calculate_equal_splits",
     "calculate_exact_splits",
     "calculate_expense_splits",
+    "calculate_pairwise_net_debts",
     "calculate_percentage_splits",
     "create_expense",
     "create_group",
     "generate_categories_etag",
+    "get_group_balances",
     "get_group_membership",
     "get_member_unsettled_pairwise_debts",
     "get_personal_wallet",

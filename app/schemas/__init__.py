@@ -28,7 +28,10 @@ from app.schemas.expense import (
     ExpenseSplitResponse,
 )
 from app.schemas.group import (
+    GroupBalancesResponse,
     GroupCreateRequest,
+    GroupDebtResponse,
+    GroupDebtUserResponse,
     GroupMemberAddRequest,
     GroupMemberResponse,
     GroupResponse,
@@ -54,7 +57,10 @@ __all__ = [
     "ExpenseResponse",
     "ExpenseSplitItemRequest",
     "ExpenseSplitResponse",
+    "GroupBalancesResponse",
     "GroupCreateRequest",
+    "GroupDebtResponse",
+    "GroupDebtUserResponse",
     "GroupMemberAddRequest",
     "GroupMemberResponse",
     "GroupResponse",

@@ -27,11 +27,15 @@ from app.services.expense_splitter import (
     calculate_percentage_splits,
     validate_split_inputs,
 )
-from app.services.group_balances_service import calculate_pairwise_net_debts, get_group_balances
+from app.services.group_balances_service import (
+    calculate_pairwise_net_debts,
+    get_group_balances,
+    get_member_unsettled_pairwise_debts,
+    get_pairwise_net_debt,
+)
 from app.services.group_service import (
     add_group_member,
     create_group,
-    get_member_unsettled_pairwise_debts,
     remove_group_member,
 )
 from app.services.wallet_service import get_personal_wallet, list_wallet_ledger, top_up_wallet
@@ -55,6 +59,7 @@ __all__ = [
     "get_group_balances",
     "get_group_membership",
     "get_member_unsettled_pairwise_debts",
+    "get_pairwise_net_debt",
     "get_personal_wallet",
     "invalidate_monthly_analytics_cache",
     "is_etag_match",

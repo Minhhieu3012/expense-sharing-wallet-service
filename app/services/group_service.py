@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import uuid
-from decimal import Decimal
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -12,9 +11,7 @@ from app.core.exceptions import (
     ConflictException,
     NotFoundException,
 )
-from app.models.expense import Expense, ExpenseSplit
 from app.models.group import Group, GroupMember
-from app.models.settlement import Settlement
 from app.models.user import User
 from app.schemas.common import format_money
 from app.schemas.group import (
@@ -25,6 +22,7 @@ from app.schemas.group import (
     GroupRole,
 )
 from app.services.authorization import get_group_membership, require_group_admin
+from app.services.group_balances_service import get_member_unsettled_pairwise_debts
 
 
 def _is_duplicate_group_member_error(exc: IntegrityError) -> bool:
@@ -151,83 +149,6 @@ def add_group_member(
         role=GroupRole(membership.role),
         joined_at=membership.joined_at,
     )
-
-
-def get_member_unsettled_pairwise_debts(
-    db: Session,
-    group_id: uuid.UUID,
-    user_id: uuid.UUID,
-) -> list[tuple[uuid.UUID, Decimal]]:
-    """Tính công nợ tay đôi ròng (Pairwise Net Debt - BR-08) chưa tất toán của một thành viên.
-
-    Quy ước dấu của net_amount với từng đối tác (counterparty):
-    - Dương (> 0.00): đối tác đang nợ user_id.
-    - Âm (< 0.00): user_id đang nợ đối tác.
-    Chỉ trả về các cặp có tổng ròng khác 0.00.
-    """
-    paid_for_others = (
-        select(
-            ExpenseSplit.user_id.label("counterparty_id"),
-            ExpenseSplit.amount.label("delta"),
-        )
-        .join(Expense, ExpenseSplit.expense_id == Expense.id)
-        .where(
-            Expense.group_id == group_id,
-            Expense.paid_by_user_id == user_id,
-            ExpenseSplit.user_id != user_id,
-        )
-    )
-
-    owed_to_others = (
-        select(
-            Expense.paid_by_user_id.label("counterparty_id"),
-            (-ExpenseSplit.amount).label("delta"),
-        )
-        .join(Expense, ExpenseSplit.expense_id == Expense.id)
-        .where(
-            Expense.group_id == group_id,
-            ExpenseSplit.user_id == user_id,
-            Expense.paid_by_user_id != user_id,
-        )
-    )
-
-    settled_from_others = select(
-        Settlement.payer_user_id.label("counterparty_id"),
-        (-Settlement.amount).label("delta"),
-    ).where(
-        Settlement.group_id == group_id,
-        Settlement.payee_user_id == user_id,
-        Settlement.payer_user_id != user_id,
-    )
-
-    settled_to_others = select(
-        Settlement.payee_user_id.label("counterparty_id"),
-        Settlement.amount.label("delta"),
-    ).where(
-        Settlement.group_id == group_id,
-        Settlement.payer_user_id == user_id,
-        Settlement.payee_user_id != user_id,
-    )
-
-    entries = union_all(
-        paid_for_others,
-        owed_to_others,
-        settled_from_others,
-        settled_to_others,
-    ).subquery("member_pairwise_entries")
-
-    net_sum_expr = func.sum(entries.c.delta)
-    stmt = (
-        select(
-            entries.c.counterparty_id,
-            net_sum_expr.label("net_amount"),
-        )
-        .group_by(entries.c.counterparty_id)
-        .having(net_sum_expr != Decimal("0.00"))
-    )
-
-    rows = db.execute(stmt).all()
-    return [(row[0], Decimal(row[1])) for row in rows if Decimal(row[1]) != Decimal("0.00")]
 
 
 def remove_group_member(

@@ -9,11 +9,13 @@ from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.group import (
+    GroupBalancesResponse,
     GroupCreateRequest,
     GroupMemberAddRequest,
     GroupMemberResponse,
     GroupResponse,
 )
+from app.services.group_balances_service import get_group_balances
 from app.services.group_service import (
     add_group_member,
     create_group,
@@ -21,6 +23,24 @@ from app.services.group_service import (
 )
 
 router = APIRouter(prefix="/groups", tags=["Groups"])
+
+
+@router.get(
+    "/{group_id}/balances",
+    response_model=GroupBalancesResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        status.HTTP_403_FORBIDDEN: {"description": "Người gọi không thuộc nhóm"},
+        status.HTTP_404_NOT_FOUND: {"description": "Không tìm thấy nhóm"},
+    },
+    summary="Xem công nợ tay đôi trong nhóm",
+)
+def get_group_balances_endpoint(
+    group_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupBalancesResponse:
+    return get_group_balances(db, group_id, current_user.id)
 
 
 @router.post(

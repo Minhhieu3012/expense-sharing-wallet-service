@@ -352,7 +352,7 @@ def test_get_member_unsettled_pairwise_debts_compiles_valid_postgresql_sql() -> 
 
     db = MagicMock()
     db.execute.return_value.all.return_value = [
-        (counterparty_id, Decimal("-100000.00")),
+        (user_id, counterparty_id, Decimal("100000.00"), False),
     ]
 
     result = get_member_unsettled_pairwise_debts(db, group_id, user_id)
@@ -361,7 +361,7 @@ def test_get_member_unsettled_pairwise_debts_compiles_valid_postgresql_sql() -> 
     stmt = db.execute.call_args.args[0]
     compiled_sql = str(stmt.compile(dialect=postgresql.dialect()))
     assert "UNION ALL" in compiled_sql
-    assert "HAVING sum(" in compiled_sql
+    assert "GROUP BY" in compiled_sql
 
 
 def test_remove_group_member_succeeds_when_admin_and_zero_unsettled_debt() -> None:
@@ -402,7 +402,9 @@ def test_remove_group_member_blocks_400_when_member_has_unsettled_debt() -> None
 
     db = _build_mock_db()
     db.scalar.side_effect = [admin_membership, target_membership]
-    db.execute.return_value.all.return_value = [(creditor_id, Decimal("-100000.00"))]
+    db.execute.return_value.all.return_value = [
+        (member_id, creditor_id, Decimal("100000.00"), False),
+    ]
 
     with pytest.raises(BadRequestException) as exc_info:
         remove_group_member(db, group_id, admin_id, member_id)

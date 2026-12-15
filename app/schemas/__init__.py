@@ -34,6 +34,13 @@ from app.schemas.group import (
     GroupResponse,
     GroupRole,
 )
+from app.schemas.wallet import (
+    LedgerEntryResponse,
+    LedgerListResponse,
+    WalletResponse,
+    WalletTopUpRequest,
+    WalletTopUpResponse,
+)
 
 __all__ = [
     "CategoryListResponse",
@@ -52,6 +59,8 @@ __all__ = [
     "GroupMemberResponse",
     "GroupResponse",
     "GroupRole",
+    "LedgerEntryResponse",
+    "LedgerListResponse",
     "LoginRequest",
     "LoginResponse",
     "MAX_LIMIT",
@@ -64,5 +73,8 @@ __all__ = [
     "RegisterResponse",
     "UTCDatetime",
     "UserResponse",
+    "WalletResponse",
     "WalletSummaryResponse",
+    "WalletTopUpRequest",
+    "WalletTopUpResponse",
 ]

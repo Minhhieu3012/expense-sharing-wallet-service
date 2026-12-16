@@ -252,15 +252,28 @@ def _settle(client, group_id, payer_id, payee_id, amount):
 
 
 @pytest.mark.parametrize(("target_index", "expected_remaining"), [(0, "-0.01"), (1, "0.01")])
-def test_delete_member_requires_full_settlement_in_the_same_group(
+def test_it04_delete_member_after_top_up_and_full_settlement(
     settlement_context, balance_engine, target_index, expected_remaining
 ):
-    client, (group_id, other_group_id), users, _ = settlement_context
-    target, actor = users[target_index], users[1 - target_index]
-    alice, bob = users
+    client, (other_group_id, group_id), (alice, bob), (_, bob_wallet) = settlement_context
+    parties = (bob, alice)
+    target, actor = parties[target_index], parties[1 - target_index]
     delete_url = f"/api/v1/groups/{group_id}/members/{target}"
+    with Session(balance_engine) as db:
+        db.get(Wallet, bob_wallet).balance = Decimal("0.00")
+        db.commit()
 
-    partial_payment = _settle(client, group_id, alice, bob, "99.99")
+    blocked = client.delete(delete_url, headers=_headers(actor))
+    assert blocked.status_code == 400, blocked.text
+    assert blocked.json()["error"]["code"] == "MEMBER_HAS_UNSETTLED_DEBT"
+
+    deposit = client.post(
+        "/api/v1/wallets/top-up", headers=_headers(bob), json={"amount": "100.00"}
+    )
+    assert deposit.status_code == 200, deposit.text
+    assert deposit.json()["balance"] == "100.00"
+
+    partial_payment = _settle(client, group_id, bob, alice, "99.99")
     assert partial_payment.status_code == 200, partial_payment.text
     blocked = client.delete(delete_url, headers=_headers(actor))
     assert blocked.status_code == 400, blocked.text
@@ -278,7 +291,7 @@ def test_delete_member_requires_full_settlement_in_the_same_group(
     with Session(balance_engine) as db:
         assert db.get(GroupMember, (group_id, target)) is not None
 
-    final_payment = _settle(client, group_id, alice, bob, "0.01")
+    final_payment = _settle(client, group_id, bob, alice, "0.01")
     assert final_payment.status_code == 200, final_payment.text
     removed = client.delete(delete_url, headers=_headers(actor))
     assert removed.status_code == 204, removed.text
@@ -286,7 +299,7 @@ def test_delete_member_requires_full_settlement_in_the_same_group(
     with Session(balance_engine) as db:
         assert db.get(GroupMember, (group_id, target)) is None
         assert db.get(GroupMember, (other_group_id, target)) is not None
-        assert get_pairwise_net_debt(db, other_group_id, bob, alice) == Decimal("100.00")
+        assert get_pairwise_net_debt(db, other_group_id, alice, bob) == Decimal("100.00")
 
 
 def _assert_no_settlement_writes(engine, group_id, wallet_ids, balances):
@@ -297,36 +310,61 @@ def _assert_no_settlement_writes(engine, group_id, wallet_ids, balances):
         assert db.scalars(ledger).all() == []
 
 
-def test_settlement_writes_both_wallets_and_linked_ledger_entries(settlement_context, balance_engine):
+@pytest.mark.parametrize(
+    ("amount", "payer_after", "payee_after", "remaining"),
+    [
+        pytest.param("30.25", "169.75", "230.25", "69.75", id="partial"),
+        pytest.param("100.00", "100.00", "300.00", None, id="full"),
+    ],
+)
+def test_it01_settlement_writes_wallets_ledger_and_updates_balances_api(
+    settlement_context, balance_engine, amount, payer_after, payee_after, remaining
+):
     client, (group_id, _), (alice, bob), (alice_wallet, bob_wallet) = settlement_context
-    response = _settle(client, group_id, alice, bob, "30.25")
+    response = _settle(client, group_id, alice, bob, amount)
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["payer_user_id"] == str(alice)
     assert body["payee_user_id"] == str(bob)
-    assert body["amount"] == "30.25"
-    assert body["sender_new_balance"] == "169.75"
+    assert body["amount"] == amount
+    assert body["sender_new_balance"] == payer_after
 
     with Session(balance_engine) as db:
-        settlement = db.get(Settlement, UUID(body["settlement_id"]))
+        settlements = db.scalars(select(Settlement).where(Settlement.group_id == group_id)).all()
+        assert len(settlements) == 1
+        settlement = settlements[0]
+        assert str(settlement.id) == body["settlement_id"]
         assert (settlement.group_id, settlement.amount, settlement.note) == (
-            group_id, Decimal("30.25"), "Payment",
+            group_id, Decimal(amount), "Payment",
         )
         assert settlement.settled_at == datetime.fromisoformat(body["settled_at"])
-        assert db.get(Wallet, alice_wallet).balance == Decimal("169.75")
-        assert db.get(Wallet, bob_wallet).balance == Decimal("230.25")
+        assert db.get(Wallet, alice_wallet).balance == Decimal(payer_after)
+        assert db.get(Wallet, bob_wallet).balance == Decimal(payee_after)
         entries = db.scalars(
-            select(LedgerTransaction).where(LedgerTransaction.reference_id == settlement.id)
+            select(LedgerTransaction).where(LedgerTransaction.wallet_id.in_((alice_wallet, bob_wallet)))
         ).all()
         assert len(entries) == 2
+        assert all(entry.reference_id == settlement.id for entry in entries)
         assert {
             row.transaction_type: (row.wallet_id, row.amount, row.balance_before, row.balance_after)
             for row in entries
         } == {
-            "SETTLEMENT_OUT": (alice_wallet, Decimal("30.25"), Decimal("200.00"), Decimal("169.75")),
-            "SETTLEMENT_IN": (bob_wallet, Decimal("30.25"), Decimal("200.00"), Decimal("230.25")),
+            "SETTLEMENT_OUT": (alice_wallet, Decimal(amount), Decimal("200.00"), Decimal(payer_after)),
+            "SETTLEMENT_IN": (bob_wallet, Decimal(amount), Decimal("200.00"), Decimal(payee_after)),
         }
-        assert get_pairwise_net_debt(db, group_id, alice, bob) == Decimal("69.75")
+
+    balances = client.get(f"/api/v1/groups/{group_id}/balances", headers=_headers(alice))
+    assert balances.status_code == 200, balances.text
+    expected_debts = []
+    if remaining is not None:
+        expected_debts.append(
+            {
+                "from_user": {"id": str(alice), "full_name": "Alice"},
+                "to_user": {"id": str(bob), "full_name": "Bob"},
+                "amount": remaining,
+            }
+        )
+    assert balances.json() == {"group_id": str(group_id), "debts": expected_debts}
 
 
 @pytest.mark.parametrize(
@@ -336,7 +374,7 @@ def test_settlement_writes_both_wallets_and_linked_ledger_entries(settlement_con
         ("200.00", "9999999999999.99", "WALLET_BALANCE_LIMIT_EXCEEDED"),
     ],
 )
-def test_settlement_rejects_invalid_wallet_balances(
+def test_it02_settlement_rejects_invalid_wallet_balances(
     settlement_context, balance_engine, payer_balance, payee_balance, error_code
 ):
     client, (group_id, _), (alice, bob), wallet_ids = settlement_context
@@ -347,15 +385,29 @@ def test_settlement_rejects_invalid_wallet_balances(
         db.commit()
     response = _settle(client, group_id, alice, bob, "10.00")
     assert response.status_code == 400, response.text
-    assert response.json()["error"]["code"] == error_code
+    body = response.json()
+    assert set(body) == {"error"}
+    assert set(body["error"]) == {"code", "message", "details"}
+    assert body["error"]["code"] == error_code
+    assert body["error"]["message"]
     _assert_no_settlement_writes(balance_engine, group_id, wallet_ids, balances)
 
 
-def test_settlement_rolls_back_every_write_when_ledger_insert_fails(settlement_context, balance_engine):
+def test_it03_settlement_rolls_back_every_write_when_ledger_insert_fails(
+    settlement_context, balance_engine
+):
     client, (group_id, _), (alice, bob), wallet_ids = settlement_context
+    writes_before_fault = []
 
-    def invalidate_incoming_amount(_mapper, _connection, entry):
+    def invalidate_incoming_amount(_mapper, connection, entry):
         if entry.transaction_type == "SETTLEMENT_IN":
+            settlement_amount = connection.scalar(
+                select(Settlement.amount).where(Settlement.id == entry.reference_id)
+            )
+            balances = dict(connection.execute(
+                select(Wallet.id, Wallet.balance).where(Wallet.id.in_(wallet_ids))
+            ).all())
+            writes_before_fault.append((settlement_amount, balances))
             entry.amount = Decimal("0.00")
 
     event.listen(LedgerTransaction, "before_insert", invalidate_incoming_amount)
@@ -364,6 +416,10 @@ def test_settlement_rolls_back_every_write_when_ledger_insert_fails(settlement_c
     finally:
         event.remove(LedgerTransaction, "before_insert", invalidate_incoming_amount)
     assert response.status_code == 500
+    assert response.json()["error"]["code"] == "INTERNAL_SERVER_ERROR"
+    assert writes_before_fault == [
+        (Decimal("10.00"), {wallet_ids[0]: Decimal("190.00"), wallet_ids[1]: Decimal("210.00")}),
+    ]
     _assert_no_settlement_writes(balance_engine, group_id, wallet_ids, [Decimal("200.00")] * 2)
 
 

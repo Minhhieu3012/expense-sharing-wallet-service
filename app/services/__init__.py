@@ -38,6 +38,7 @@ from app.services.group_service import (
     create_group,
     remove_group_member,
 )
+from app.services.settlement_service import settle_group_debt, validate_settlement
 from app.services.wallet_service import get_personal_wallet, list_wallet_ledger, top_up_wallet
 
 __all__ = [
@@ -72,6 +73,8 @@ __all__ = [
     "remove_group_member",
     "require_group_admin",
     "require_group_member",
+    "settle_group_debt",
     "top_up_wallet",
+    "validate_settlement",
     "validate_split_inputs",
 ]

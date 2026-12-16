@@ -15,14 +15,31 @@ from app.schemas.group import (
     GroupMemberResponse,
     GroupResponse,
 )
+from app.schemas.settlement import SettlementRequest, SettlementResponse
 from app.services.group_balances_service import get_group_balances
 from app.services.group_service import (
     add_group_member,
     create_group,
     remove_group_member,
 )
+from app.services.settlement_service import settle_group_debt
 
 router = APIRouter(prefix="/groups", tags=["Groups"])
+
+
+@router.post(
+    "/{group_id}/settle",
+    response_model=SettlementResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Thanh toán công nợ từ ví cá nhân",
+)
+def settle_group_debt_endpoint(
+    group_id: uuid.UUID,
+    payload: SettlementRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SettlementResponse:
+    return settle_group_debt(db, group_id, current_user=current_user, payload=payload)
 
 
 @router.get(

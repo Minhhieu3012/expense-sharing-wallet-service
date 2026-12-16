@@ -4,13 +4,24 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.core.exceptions import BadRequestException, ForbiddenException, NotFoundException
+from app.main import app
 from app.models.group import GroupMember
 from app.models.user import User
 
 GROUP_ID, PAYER_ID, PAYEE_ID = (UUID(int=index) for index in range(1, 4))
+
+
+def test_settlement_endpoint_requires_bearer_token() -> None:
+    response = TestClient(app).post(
+        f"/api/v1/groups/{GROUP_ID}/settle",
+        json={"payee_id": str(PAYEE_ID), "amount": "1.00"},
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
 
 
 @pytest.mark.parametrize("amount", ["0.00", "-0.01", "1.001", "1.230", "NaN", "10000000000000.00", 1.2])

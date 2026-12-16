@@ -210,7 +210,10 @@ def settlement_context(balance_engine, monkeypatch):
         db.flush()
         category_id = db.scalar(select(Category.id).where(Category.code == "FOOD"))
         for group_id, debtor, creditor in ((group_ids[0], alice, bob), (group_ids[1], bob, alice)):
-            db.add_all(GroupMember(group_id=group_id, user_id=user_id) for user_id in (alice, bob))
+            db.add_all(
+                GroupMember(group_id=group_id, user_id=user_id, role="ADMIN")
+                for user_id in (alice, bob)
+            )
             db.add(
                 Expense(
                     group_id=group_id, paid_by_user_id=creditor, created_by_user_id=creditor,
@@ -246,6 +249,44 @@ def _settle(client, group_id, payer_id, payee_id, amount):
         headers=_headers(payer_id),
         json={"payee_id": str(payee_id), "amount": amount, "note": "Payment"},
     )
+
+
+@pytest.mark.parametrize(("target_index", "expected_remaining"), [(0, "-0.01"), (1, "0.01")])
+def test_delete_member_requires_full_settlement_in_the_same_group(
+    settlement_context, balance_engine, target_index, expected_remaining
+):
+    client, (group_id, other_group_id), users, _ = settlement_context
+    target, actor = users[target_index], users[1 - target_index]
+    alice, bob = users
+    delete_url = f"/api/v1/groups/{group_id}/members/{target}"
+
+    partial_payment = _settle(client, group_id, alice, bob, "99.99")
+    assert partial_payment.status_code == 200, partial_payment.text
+    blocked = client.delete(delete_url, headers=_headers(actor))
+    assert blocked.status_code == 400, blocked.text
+    error = blocked.json()["error"]
+    assert set(error) == {"code", "message", "details"}
+    assert error["code"] == "MEMBER_HAS_UNSETTLED_DEBT"
+    assert error["message"]
+    assert error["details"] == {
+        "group_id": str(group_id),
+        "user_id": str(target),
+        "unsettled_balances": [
+            {"counterparty_user_id": str(actor), "net_amount": expected_remaining},
+        ],
+    }
+    with Session(balance_engine) as db:
+        assert db.get(GroupMember, (group_id, target)) is not None
+
+    final_payment = _settle(client, group_id, alice, bob, "0.01")
+    assert final_payment.status_code == 200, final_payment.text
+    removed = client.delete(delete_url, headers=_headers(actor))
+    assert removed.status_code == 204, removed.text
+    assert removed.content == b""
+    with Session(balance_engine) as db:
+        assert db.get(GroupMember, (group_id, target)) is None
+        assert db.get(GroupMember, (other_group_id, target)) is not None
+        assert get_pairwise_net_debt(db, other_group_id, bob, alice) == Decimal("100.00")
 
 
 def _assert_no_settlement_writes(engine, group_id, wallet_ids, balances):

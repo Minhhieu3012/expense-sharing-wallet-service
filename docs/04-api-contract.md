@@ -379,7 +379,7 @@ Mọi lỗi phát sinh từ tầng xác thực, kiểm tra dữ liệu đầu v�
 
   ```json
   {
-    "payee_user_id": "550e8400-e29b-41d4-a716-446655440001",
+    "payee_id": "550e8400-e29b-41d4-a716-446655440001",
     "amount": "100000.00",
     "note": "Trả tiền lẩu gà lá é"
   }

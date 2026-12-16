@@ -37,6 +37,7 @@ from app.schemas.group import (
     GroupResponse,
     GroupRole,
 )
+from app.schemas.settlement import SettlementRequest, SettlementResponse
 from app.schemas.wallet import (
     LedgerEntryResponse,
     LedgerListResponse,
@@ -77,6 +78,8 @@ __all__ = [
     "RefreshTokenResponse",
     "RegisterRequest",
     "RegisterResponse",
+    "SettlementRequest",
+    "SettlementResponse",
     "UTCDatetime",
     "UserResponse",
     "WalletResponse",

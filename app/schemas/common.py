@@ -4,7 +4,15 @@ from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Generic, Self, TypeVar
 
-from pydantic import BaseModel, EmailStr, Field, PlainSerializer, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    EmailStr,
+    Field,
+    PlainSerializer,
+    WithJsonSchema,
+)
 
 TWO_DECIMAL_PLACES = Decimal("0.01")
 DEFAULT_PAGE = 1
@@ -55,6 +63,34 @@ MoneyDecimal = Annotated[
             "example": "0.00",
             "pattern": r"^-?\d+\.\d{2}$",
         }
+    ),
+]
+
+
+def _reject_float_amount(value: object) -> object:
+    if isinstance(value, float):
+        raise ValueError("Số tiền phải được truyền dưới dạng chuỗi thập phân.")
+    return value
+
+
+def _validate_amount_decimal_places(value: Decimal) -> Decimal:
+    if value.as_tuple().exponent < -2:
+        raise ValueError("Số tiền chỉ được có tối đa 2 chữ số thập phân.")
+    return value
+
+
+PositiveMoneyDecimal = Annotated[
+    MoneyDecimal,
+    Field(gt=Decimal("0.00"), max_digits=15, decimal_places=2),
+    BeforeValidator(_reject_float_amount),
+    AfterValidator(_validate_amount_decimal_places),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "example": "500000.00",
+            "pattern": r"^(?!0+\.00$)\d{1,13}\.\d{2}$",
+        },
+        mode="validation",
     ),
 ]
 
@@ -134,6 +170,7 @@ __all__ = [
     "MoneyDecimal",
     "PaginatedResponse",
     "PaginationMeta",
+    "PositiveMoneyDecimal",
     "UTCDatetime",
     "format_money",
     "format_utc_datetime",

@@ -414,8 +414,9 @@ Mọi lỗi phát sinh từ tầng xác thực, kiểm tra dữ liệu đầu v�
 - **Endpoint:** `GET /api/v1/groups/{group_id}/analytics/monthly` | `[Auth: Bearer - Thành viên nhóm]`
 - **Mục đích:** Thực hiện truy vấn tổng hợp **SQL** (`SUM`, `GROUP BY`) trên **PostgreSQL** và lưu kết quả vào **Redis** với khóa `analytics:group:{group_id}:{year}-{month}` (TTL `900s`). Khóa này tự động bị xóa khi có sự kiện tạo khoản chi mới tại `4.1`.
 - **Query Parameters:**
-  - `year` _(Integer, bắt buộc, ví dụ: `2026`)_
+  - `year` _(Integer, bắt buộc, từ `1` đến `9999`, ví dụ: `2026`)_
   - `month` _(Integer, bắt buộc, từ `1` đến `12`, ví dụ: `11`)_
+- **Phân quyền:** Kiểm tra tư cách thành viên trước khi đọc Redis. Nhóm không tồn tại trả `404`, người dùng ngoài nhóm nhận `403`. Tháng tính theo UTC.
 - **Response Headers:**
 
   ```http
@@ -429,19 +430,23 @@ Mọi lỗi phát sinh từ tầng xác thực, kiểm tra dữ liệu đầu v�
   ```json
   {
     "group_id": "880e8400-e29b-41d4-a716-446655440010",
-    "period": "2026-11",
-    "total_spent": "1250000.00",
-    "breakdown_by_category": [
+    "year": 2026,
+    "month": 11,
+    "total_amount": "1250000.00",
+    "total_expenses_count": 5,
+    "categories": [
       {
         "category_id": 1,
         "category_name": "Ăn uống",
-        "total_amount": "850000.00",
+        "amount": "850000.00",
+        "expense_count": 3,
         "percentage": "68.00"
       },
       {
         "category_id": 2,
         "category_name": "Di chuyển",
-        "total_amount": "400000.00",
+        "amount": "400000.00",
+        "expense_count": 2,
         "percentage": "32.00"
       }
     ]

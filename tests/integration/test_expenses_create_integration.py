@@ -579,36 +579,50 @@ def test_create_expense_invalidates_real_redis_analytics_key_immediately_after_c
     client, engine, redis_keys = expense_test_env
     group_id, alice, bob, _charlie = _setup_group_with_members(client, prefix="cache")
     food_cat_id = _get_food_category_id(engine)
+    title = "Bữa tối kiểm chứng Redis invalidation"
 
-    # Đặt sẵn key giả của tháng 2026-11 (bị ảnh hưởng) và tháng 2026-10 (không bị ảnh hưởng) trên Redis thật
     target_key = build_monthly_analytics_cache_key(uuid.UUID(group_id), 2026, 11)
     unrelated_key = build_monthly_analytics_cache_key(uuid.UUID(group_id), 2026, 10)
-    redis_keys.extend([target_key, unrelated_key])
+    other_group_key = build_monthly_analytics_cache_key(uuid.uuid4(), 2026, 11)
+    redis_keys.extend([target_key, unrelated_key, other_group_key])
 
     redis_client.set(target_key, '{"period":"2026-11","total_spent":"999999.00"}', ex=900)
     redis_client.set(unrelated_key, '{"period":"2026-10","total_spent":"111111.00"}', ex=900)
-    assert redis_client.get(target_key) is not None
-    assert redis_client.get(unrelated_key) is not None
+    redis_client.set(other_group_key, '{"period":"2026-11","total_spent":"222222.00"}', ex=900)
 
-    # Gọi API tạo khoản chi vào tháng 2026-11 -> 201 Created
-    response = client.post(
-        f"/api/v1/groups/{group_id}/expenses",
-        headers=alice["headers"],
-        json={
-            "title": "Bữa tối kiểm chứng Redis invalidation",
-            "total_amount": "250000.00",
-            "paid_by_user_id": alice["id"],
-            "category_id": food_cat_id,
-            "expense_date": "2026-11-20T12:00:00Z",
-            "split_type": "EQUAL",
-            "splits": [{"user_id": alice["id"]}, {"user_id": bob["id"]}],
-        },
-    )
+    delete_from_redis = redis_client.delete
+
+    def check_commit_then_delete(key: str) -> int:
+        # Session độc lập chỉ nhìn thấy khoản chi và các phần chia sau khi commit.
+        with Session(engine) as db:
+            expense = db.scalar(
+                select(Expense).where(Expense.group_id == uuid.UUID(group_id), Expense.title == title)
+            )
+            assert expense is not None
+            assert expense.total_amount == Decimal("250000.00")
+            assert len(expense.splits) == 2
+        return delete_from_redis(key)
+
+    with patch.object(redis_client, "delete", side_effect=check_commit_then_delete) as delete:
+        response = client.post(
+            f"/api/v1/groups/{group_id}/expenses",
+            headers=alice["headers"],
+            json={
+                "title": title,
+                "total_amount": "250000.00",
+                "paid_by_user_id": alice["id"],
+                "category_id": food_cat_id,
+                "expense_date": "2026-11-20T12:00:00Z",
+                "split_type": "EQUAL",
+                "splits": [{"user_id": alice["id"]}, {"user_id": bob["id"]}],
+            },
+        )
+        delete.assert_called_once_with(target_key)
     assert response.status_code == 201
 
-    # Khẳng định khóa tháng 2026-11 đã bị xóa ngay trên Redis thật, khóa tháng khác vẫn giữ nguyên
     assert redis_client.get(target_key) is None
     assert redis_client.get(unrelated_key) == '{"period":"2026-10","total_spent":"111111.00"}'
+    assert redis_client.get(other_group_key) == '{"period":"2026-11","total_spent":"222222.00"}'
 
 
 def test_monthly_analytics_cache_is_private_and_updates_after_an_expense(

@@ -1,10 +1,13 @@
+from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 from redis.exceptions import RedisError
+from sqlalchemy.dialects import postgresql
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
@@ -79,7 +82,12 @@ def test_member_receives_the_cached_analytics_response(analytics_context):
 def test_member_receives_analytics_from_the_database_when_redis_is_down(analytics_context):
     client, db, cache = analytics_context
     db.scalar.return_value = GroupMember(group_id=GROUP_ID, user_id=USER_ID)
-    db.execute.return_value.all.return_value = [(1, "Food", Decimal("12.30"), 2)]
+    db.execute.return_value.all.return_value = [
+        SimpleNamespace(
+            category_id=1, category_name="Food", amount=Decimal("12.30"), expense_count=2,
+            total_amount=Decimal("12.30"), total_expenses_count=2,
+        )
+    ]
     cache.get.side_effect = RedisError("Unavailable")
     cache.setex.side_effect = RedisError("Unavailable")
     response = client.get(URL, params={"year": 2026, "month": 11})
@@ -88,3 +96,35 @@ def test_member_receives_analytics_from_the_database_when_redis_is_down(analytic
     assert response.json()["total_amount"] == "12.30"
     assert response.json()["total_expenses_count"] == 2
     assert response.json()["categories"][0]["percentage"] == "100.00"
+
+
+@pytest.mark.parametrize(
+    ("year", "month", "end"),
+    [
+        (2026, 11, datetime(2026, 12, 1, tzinfo=timezone.utc)),
+        (2026, 12, datetime(2027, 1, 1, tzinfo=timezone.utc)),
+        (9999, 12, "10000-01-01T00:00:00Z"),
+    ],
+)
+def test_analytics_queries_a_half_open_month_and_aggregates_in_postgresql(
+    analytics_context, year, month, end
+):
+    client, db, cache = analytics_context
+    db.scalar.return_value = GroupMember(group_id=GROUP_ID, user_id=USER_ID)
+    db.execute.return_value.all.return_value = []
+    cache.get.return_value = None
+
+    response = client.get(URL, params={"year": year, "month": month})
+
+    assert response.status_code == 200
+    compiled = db.execute.call_args.args[0].compile(dialect=postgresql.dialect())
+    sql = str(compiled).lower()
+    assert "expenses.group_id =" in sql
+    assert "expenses.expense_date >=" in sql
+    assert "expenses.expense_date < " in sql
+    assert "extract" not in sql
+    assert "group by expenses.category_id, categories.name" in sql
+    assert "sum(expenses.total_amount)" in sql
+    assert "count(expenses.id)" in sql
+    assert datetime(year, month, 1, tzinfo=timezone.utc) in compiled.params.values()
+    assert end in compiled.params.values()

@@ -650,6 +650,15 @@ def test_monthly_analytics_cache_is_private_and_updates_after_an_expense(
         "group_id": group_id, "year": 2026, "month": 11,
         "total_amount": "0.00", "total_expenses_count": 0, "categories": [],
     }
+    empty_hit = client.get(url, headers=headers, params=params)
+    assert empty_hit.status_code == 200, empty_hit.text
+    assert empty_hit.headers["X-Cache-Status"] == "HIT"
+    assert empty_hit.json() == empty.json()
+
+    redis_keys.append(build_monthly_analytics_cache_key(uuid.UUID(group_id), 9999, 12))
+    last_supported_month = client.get(url, headers=headers, params={"year": 9999, "month": 12})
+    assert last_supported_month.status_code == 200, last_supported_month.text
+    assert last_supported_month.json()["categories"] == []
     add_expense(food_id, "20.00", "2026-10-31T23:59:59Z")
     add_expense(food_id, "1.00", "2026-11-01T00:00:00Z")
     add_expense(transport_id, "2.00", "2026-11-30T23:59:59Z")

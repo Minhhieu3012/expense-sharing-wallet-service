@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from calendar import monthrange
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
@@ -9,7 +8,7 @@ from uuid import UUID
 from pydantic import ValidationError
 from redis import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import BigInteger, DateTime, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.models.category import Category
@@ -30,36 +29,56 @@ logger = logging.getLogger(__name__)
 def _summarize_month(
     db: Session, group_id: UUID, query: MonthlyAnalyticsQuery
 ) -> MonthlyAnalyticsResponse:
-    last_day = monthrange(query.year, query.month)[1]
-    start = datetime(query.year, query.month, 1, tzinfo=timezone.utc)
-    end = start.replace(day=last_day, hour=23, minute=59, second=59, microsecond=999999)
+    start_date = datetime(query.year, query.month, 1, tzinfo=timezone.utc)
+    next_year, next_month = (
+        (query.year + 1, 1) if query.month == 12 else (query.year, query.month + 1)
+    )
+    if next_year > datetime.max.year:
+        # PostgreSQL có thể biểu diễn cận trên của tháng 12 năm 9999.
+        end_date = cast("10000-01-01T00:00:00Z", DateTime(timezone=True))
+    else:
+        end_date = datetime(next_year, next_month, 1, tzinfo=timezone.utc)
+
+    category_amount = func.sum(Expense.total_amount)
+    category_count = func.count(Expense.id)
     stmt = (
-        select(Category.id, Category.name, func.sum(Expense.total_amount), func.count(Expense.id))
+        select(
+            Expense.category_id,
+            Category.name.label("category_name"),
+            category_amount.label("amount"),
+            category_count.label("expense_count"),
+            func.sum(category_amount).over().label("total_amount"),
+            cast(func.sum(category_count).over(), BigInteger).label("total_expenses_count"),
+        )
         .select_from(Expense)
         .join(Category, Expense.category_id == Category.id)
-        .where(Expense.group_id == group_id, Expense.expense_date.between(start, end))
-        .group_by(Category.id, Category.name)
-        .order_by(Category.id)
+        .where(
+            Expense.group_id == group_id,
+            Expense.expense_date >= start_date,
+            Expense.expense_date < end_date,
+        )
+        .group_by(Expense.category_id, Category.name)
+        .order_by(Expense.category_id)
     )
     rows = db.execute(stmt).all()
-    total_amount = sum((amount for _, _, amount, _ in rows), Decimal("0.00"))
+    total_amount = rows[0].total_amount if rows else Decimal("0.00")
     return MonthlyAnalyticsResponse(
         group_id=group_id,
         year=query.year,
         month=query.month,
         total_amount=total_amount,
-        total_expenses_count=sum(count for _, _, _, count in rows),
+        total_expenses_count=rows[0].total_expenses_count if rows else 0,
         categories=[
             MonthlyAnalyticsCategory(
-                category_id=category_id,
-                category_name=category_name,
-                amount=amount,
-                expense_count=count,
-                percentage=(amount * Decimal("100") / total_amount).quantize(
+                category_id=row.category_id,
+                category_name=row.category_name,
+                amount=row.amount,
+                expense_count=row.expense_count,
+                percentage=(row.amount * Decimal("100") / total_amount).quantize(
                     TWO_DECIMAL_PLACES, rounding=ROUND_HALF_UP
                 ),
             )
-            for category_id, category_name, amount, count in rows
+            for row in rows
         ],
     )
 

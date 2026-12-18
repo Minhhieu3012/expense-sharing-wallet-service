@@ -104,7 +104,7 @@ def get_monthly_analytics(
 
     report = _summarize_month(db, group_id, query)
     try:
-        redis_client.setex(cache_key, MONTHLY_ANALYTICS_TTL_SECONDS, report.model_dump_json())
+        redis_client.set(cache_key, report.model_dump_json(), ex=MONTHLY_ANALYTICS_TTL_SECONDS)
     except RedisError:
         logger.warning("Không thể lưu cache báo cáo tháng vào Redis.")
     return report, False

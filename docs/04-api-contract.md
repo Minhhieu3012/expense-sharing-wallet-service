@@ -412,7 +412,7 @@ Mọi lỗi phát sinh từ tầng xác thực, kiểm tra dữ liệu đầu v�
 #### `6.1. Thống kê tổng chi tiêu nhóm theo danh mục trong tháng`
 
 - **Endpoint:** `GET /api/v1/groups/{group_id}/analytics/monthly` | `[Auth: Bearer - Thành viên nhóm]`
-- **Mục đích:** Thực hiện truy vấn tổng hợp **SQL** (`SUM`, `GROUP BY`) trên **PostgreSQL** và lưu kết quả vào **Redis** với khóa `analytics:group:{group_id}:{year}-{month}` (TTL `900s`). Khóa này tự động bị xóa khi có sự kiện tạo khoản chi mới tại `4.1`.
+- **Mục đích:** Thực hiện truy vấn tổng hợp **SQL** (`SUM`, `GROUP BY`) trên **PostgreSQL** và lưu kết quả vào **Redis** với khóa `analytics:group:{group_id}:monthly:{year}:{month:02d}` (TTL `900s`). Khóa này tự động bị xóa khi có sự kiện tạo khoản chi mới tại `4.1`.
 - **Query Parameters:**
   - `year` _(Integer, bắt buộc, từ `1` đến `9999`, ví dụ: `2026`)_
   - `month` _(Integer, bắt buộc, từ `1` đến `12`, ví dụ: `11`)_

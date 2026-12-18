@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -79,6 +80,40 @@ def test_member_receives_the_cached_analytics_response(analytics_context):
     db.execute.assert_not_called()
 
 
+def test_analytics_miss_stores_decimal_json_with_ttl_then_hit_skips_sql(analytics_context):
+    client, db, cache = analytics_context
+    db.scalar.return_value = GroupMember(group_id=GROUP_ID, user_id=USER_ID)
+    db.execute.return_value.all.return_value = [
+        SimpleNamespace(
+            category_id=1, category_name="Food", amount=Decimal("12.30"), expense_count=2,
+            total_amount=Decimal("12.30"), total_expenses_count=2,
+        )
+    ]
+    cache.get.return_value = None
+    params = {"year": 2026, "month": 2}
+    key = f"analytics:group:{GROUP_ID}:monthly:2026:02"
+
+    miss = client.get(URL, params=params)
+    assert miss.status_code == 200
+    assert miss.headers["X-Cache-Status"] == "MISS"
+    cache.get.assert_called_once_with(key)
+    cache.set.assert_called_once()
+    (stored_key, stored_report), options = cache.set.call_args
+    assert stored_key == key
+    assert options == {"ex": 900}
+    assert json.loads(stored_report) == miss.json()
+    assert json.loads(stored_report)["total_amount"] == "12.30"
+    assert json.loads(stored_report)["categories"][0]["percentage"] == "100.00"
+
+    cache.get.return_value = stored_report
+    hit = client.get(URL, params=params)
+    assert hit.status_code == 200
+    assert hit.headers["X-Cache-Status"] == "HIT"
+    assert hit.json() == miss.json()
+    db.execute.assert_called_once()
+    cache.set.assert_called_once()
+
+
 def test_member_receives_analytics_from_the_database_when_redis_is_down(analytics_context):
     client, db, cache = analytics_context
     db.scalar.return_value = GroupMember(group_id=GROUP_ID, user_id=USER_ID)
@@ -89,7 +124,7 @@ def test_member_receives_analytics_from_the_database_when_redis_is_down(analytic
         )
     ]
     cache.get.side_effect = RedisError("Unavailable")
-    cache.setex.side_effect = RedisError("Unavailable")
+    cache.set.side_effect = RedisError("Unavailable")
     response = client.get(URL, params={"year": 2026, "month": 11})
     assert response.status_code == 200
     assert response.headers["X-Cache-Status"] == "MISS"

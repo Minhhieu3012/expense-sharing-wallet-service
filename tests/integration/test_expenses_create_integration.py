@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -579,33 +579,212 @@ def test_create_expense_invalidates_real_redis_analytics_key_immediately_after_c
     client, engine, redis_keys = expense_test_env
     group_id, alice, bob, _charlie = _setup_group_with_members(client, prefix="cache")
     food_cat_id = _get_food_category_id(engine)
+    title = "Bữa tối kiểm chứng Redis invalidation"
 
-    # Đặt sẵn key giả của tháng 2026-11 (bị ảnh hưởng) và tháng 2026-10 (không bị ảnh hưởng) trên Redis thật
     target_key = build_monthly_analytics_cache_key(uuid.UUID(group_id), 2026, 11)
     unrelated_key = build_monthly_analytics_cache_key(uuid.UUID(group_id), 2026, 10)
-    redis_keys.extend([target_key, unrelated_key])
+    other_group_key = build_monthly_analytics_cache_key(uuid.uuid4(), 2026, 11)
+    redis_keys.extend([target_key, unrelated_key, other_group_key])
 
     redis_client.set(target_key, '{"period":"2026-11","total_spent":"999999.00"}', ex=900)
     redis_client.set(unrelated_key, '{"period":"2026-10","total_spent":"111111.00"}', ex=900)
-    assert redis_client.get(target_key) is not None
-    assert redis_client.get(unrelated_key) is not None
+    redis_client.set(other_group_key, '{"period":"2026-11","total_spent":"222222.00"}', ex=900)
 
-    # Gọi API tạo khoản chi vào tháng 2026-11 -> 201 Created
-    response = client.post(
-        f"/api/v1/groups/{group_id}/expenses",
-        headers=alice["headers"],
-        json={
-            "title": "Bữa tối kiểm chứng Redis invalidation",
-            "total_amount": "250000.00",
-            "paid_by_user_id": alice["id"],
-            "category_id": food_cat_id,
-            "expense_date": "2026-11-20T12:00:00Z",
-            "split_type": "EQUAL",
-            "splits": [{"user_id": alice["id"]}, {"user_id": bob["id"]}],
-        },
-    )
+    delete_from_redis = redis_client.delete
+
+    def check_commit_then_delete(key: str) -> int:
+        # Session độc lập chỉ nhìn thấy khoản chi và các phần chia sau khi commit.
+        with Session(engine) as db:
+            expense = db.scalar(
+                select(Expense).where(Expense.group_id == uuid.UUID(group_id), Expense.title == title)
+            )
+            assert expense is not None
+            assert expense.total_amount == Decimal("250000.00")
+            assert len(expense.splits) == 2
+        return delete_from_redis(key)
+
+    with patch.object(redis_client, "delete", side_effect=check_commit_then_delete) as delete:
+        response = client.post(
+            f"/api/v1/groups/{group_id}/expenses",
+            headers=alice["headers"],
+            json={
+                "title": title,
+                "total_amount": "250000.00",
+                "paid_by_user_id": alice["id"],
+                "category_id": food_cat_id,
+                "expense_date": "2026-11-20T12:00:00Z",
+                "split_type": "EQUAL",
+                "splits": [{"user_id": alice["id"]}, {"user_id": bob["id"]}],
+            },
+        )
+        delete.assert_called_once_with(target_key)
     assert response.status_code == 201
 
-    # Khẳng định khóa tháng 2026-11 đã bị xóa ngay trên Redis thật, khóa tháng khác vẫn giữ nguyên
     assert redis_client.get(target_key) is None
     assert redis_client.get(unrelated_key) == '{"period":"2026-10","total_spent":"111111.00"}'
+    assert redis_client.get(other_group_key) == '{"period":"2026-11","total_spent":"222222.00"}'
+
+
+@pytest.fixture
+def analytics_cache_group(expense_test_env: tuple[TestClient, Engine, list[str]]):
+    client, engine, redis_keys = expense_test_env
+    member = _register_and_login(client, prefix="analytics.member", full_name="Analytics Member")
+    response = client.post(
+        "/api/v1/groups", headers=member["headers"], json={"name": "Monthly analytics"}
+    )
+    assert response.status_code == 201, response.text
+    group_id = response.json()["id"]
+    key = build_monthly_analytics_cache_key(uuid.UUID(group_id), 2026, 11)
+    redis_keys.append(key)
+    return client, engine, group_id, member, key
+
+
+def _read_monthly_report(client, group_id, member, *, year=2026, month=11):
+    return client.get(
+        f"/api/v1/groups/{group_id}/analytics/monthly",
+        headers=member["headers"],
+        params={"year": year, "month": month},
+    )
+
+
+def _add_analytics_expense(
+    client, group_id, member, category_id, amount, expense_date="2026-11-10T12:00:00Z"
+) -> None:
+    response = client.post(
+        f"/api/v1/groups/{group_id}/expenses",
+        headers=member["headers"],
+        json={
+            "title": "Monthly analytics test",
+            "total_amount": amount,
+            "paid_by_user_id": member["id"],
+            "category_id": category_id,
+            "expense_date": expense_date,
+            "split_type": "EQUAL",
+            "splits": [{"user_id": member["id"]}],
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+def test_it01_monthly_analytics_miss_returns_postgresql_totals_and_sets_ttl(analytics_cache_group):
+    client, engine, group_id, member, key = analytics_cache_group
+    food_id = _get_food_category_id(engine)
+    with Session(engine) as db:
+        transport_id = db.scalar(select(Category.id).where(Category.code == "TRANSPORT"))
+    assert transport_id is not None
+    _add_analytics_expense(client, group_id, member, food_id, "20.00", "2026-10-31T23:59:59Z")
+    _add_analytics_expense(client, group_id, member, food_id, "1.00", "2026-11-01T00:00:00Z")
+    _add_analytics_expense(
+        client, group_id, member, transport_id, "2.00", "2026-11-30T23:59:59Z"
+    )
+    _add_analytics_expense(client, group_id, member, food_id, "40.00", "2026-12-01T00:00:00Z")
+    assert redis_client.get(key) is None
+
+    miss = _read_monthly_report(client, group_id, member)
+
+    assert miss.status_code == 200, miss.text
+    assert miss.headers["X-Cache-Status"] == "MISS"
+    assert miss.json() == {
+        "group_id": group_id, "year": 2026, "month": 11,
+        "total_amount": "3.00", "total_expenses_count": 2,
+        "categories": [
+            {"category_id": food_id, "category_name": "Ăn uống", "amount": "1.00",
+             "expense_count": 1, "percentage": "33.33"},
+            {"category_id": transport_id, "category_name": "Di chuyển", "amount": "2.00",
+             "expense_count": 1, "percentage": "66.67"},
+        ],
+    }
+    assert redis_client.get(key) is not None
+    assert 0 < redis_client.ttl(key) <= 900
+
+
+def test_it02_monthly_analytics_hit_returns_same_report_without_querying_expenses(analytics_cache_group):
+    client, engine, group_id, member, _ = analytics_cache_group
+    _add_analytics_expense(client, group_id, member, _get_food_category_id(engine), "12.30")
+    expense_queries = []
+
+    def record_expense_queries(_conn, _cursor, statement, _params, _context, _executemany):
+        sql = " ".join(statement.lower().split())
+        if "from expenses" in sql:
+            expense_queries.append(sql)
+
+    event.listen(engine, "before_cursor_execute", record_expense_queries)
+    try:
+        miss = _read_monthly_report(client, group_id, member)
+        assert miss.status_code == 200, miss.text
+        assert miss.headers["X-Cache-Status"] == "MISS"
+        assert len(expense_queries) == 1
+        assert "sum(" in expense_queries[0] and "group by" in expense_queries[0]
+        expense_queries.clear()
+
+        hit = _read_monthly_report(client, group_id, member)
+
+        assert hit.status_code == 200, hit.text
+        assert hit.headers["X-Cache-Status"] == "HIT"
+        assert hit.json() == miss.json()
+        assert expense_queries == []
+    finally:
+        event.remove(engine, "before_cursor_execute", record_expense_queries)
+
+
+def test_it03_new_expense_invalidates_a_hot_month_and_recaches_updated_totals(analytics_cache_group):
+    client, engine, group_id, member, key = analytics_cache_group
+    food_id = _get_food_category_id(engine)
+    _add_analytics_expense(client, group_id, member, food_id, "3.00")
+    miss = _read_monthly_report(client, group_id, member)
+    assert miss.status_code == 200 and miss.headers["X-Cache-Status"] == "MISS"
+    hit = _read_monthly_report(client, group_id, member)
+    assert hit.status_code == 200 and hit.headers["X-Cache-Status"] == "HIT"
+    assert hit.json()["total_amount"] == "3.00"
+
+    _add_analytics_expense(client, group_id, member, food_id, "1.00")
+    assert redis_client.get(key) is None
+
+    updated = _read_monthly_report(client, group_id, member)
+    assert updated.status_code == 200, updated.text
+    assert updated.headers["X-Cache-Status"] == "MISS"
+    assert updated.json()["total_amount"] == "4.00"
+    assert updated.json()["total_expenses_count"] == 2
+    assert updated.json()["categories"][0]["expense_count"] == 2
+    recached = _read_monthly_report(client, group_id, member)
+    assert recached.status_code == 200 and recached.headers["X-Cache-Status"] == "HIT"
+    assert recached.json() == updated.json()
+
+
+def test_it04_outsider_cannot_read_a_hot_monthly_report(analytics_cache_group):
+    client, engine, group_id, member, key = analytics_cache_group
+    outsider = _register_and_login(client, prefix="analytics.outsider", full_name="Outside User")
+    _add_analytics_expense(client, group_id, member, _get_food_category_id(engine), "12.30")
+    miss = _read_monthly_report(client, group_id, member)
+    assert miss.status_code == 200 and miss.headers["X-Cache-Status"] == "MISS"
+    hit = _read_monthly_report(client, group_id, member)
+    assert hit.status_code == 200 and hit.headers["X-Cache-Status"] == "HIT"
+    assert hit.json()["total_amount"] == "12.30"
+    cached = redis_client.get(key)
+    assert cached is not None
+
+    denied = _read_monthly_report(client, group_id, outsider)
+
+    _assert_error_envelope(denied, expected_status=403, expected_code="GROUP_ACCESS_DENIED")
+    assert "X-Cache-Status" not in denied.headers
+    assert redis_client.get(key) == cached
+
+
+@pytest.mark.parametrize(("year", "month"), [(2026, 11), (9999, 12)])
+def test_monthly_analytics_caches_an_empty_month(analytics_cache_group, expense_test_env, year, month):
+    client, _, group_id, member, default_key = analytics_cache_group
+    key = build_monthly_analytics_cache_key(uuid.UUID(group_id), year, month)
+    if key != default_key:
+        expense_test_env[2].append(key)
+
+    empty = _read_monthly_report(client, group_id, member, year=year, month=month)
+
+    assert empty.status_code == 200, empty.text
+    assert empty.headers["X-Cache-Status"] == "MISS"
+    assert empty.json() == {
+        "group_id": group_id, "year": year, "month": month,
+        "total_amount": "0.00", "total_expenses_count": 0, "categories": [],
+    }
+    cached = _read_monthly_report(client, group_id, member, year=year, month=month)
+    assert cached.status_code == 200 and cached.headers["X-Cache-Status"] == "HIT"
+    assert cached.json() == empty.json()

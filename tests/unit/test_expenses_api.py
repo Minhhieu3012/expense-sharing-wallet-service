@@ -124,7 +124,7 @@ def test_post_expenses_returns_201_created_and_invalidates_redis_cache() -> None
         },
     ]
 
-    fake_redis.delete.assert_called_once_with(f"analytics:group:{group_id}:2026-11")
+    fake_redis.delete.assert_called_once_with(f"analytics:group:{group_id}:monthly:2026:11")
 
 
 def test_post_expenses_returns_403_400_422_in_standard_error_envelope() -> None:

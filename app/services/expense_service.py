@@ -43,8 +43,8 @@ def build_monthly_analytics_cache_key(
     year: int,
     month: int,
 ) -> str:
-    """Sinh khóa cache Redis thống kê chi tiêu theo tháng chuẩn: analytics:group:{group_id}:{year}-{month}."""
-    return f"analytics:group:{group_id}:{year:04d}-{month:02d}"
+    """Sinh khóa Redis dùng chung khi đọc, ghi và vô hiệu hóa báo cáo tháng."""
+    return f"analytics:group:{group_id}:monthly:{year}:{month:02d}"
 
 
 def invalidate_monthly_analytics_cache(

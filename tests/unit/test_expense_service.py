@@ -266,7 +266,7 @@ def test_create_expense_invalidates_redis_analytics_key_only_after_commit() -> N
     membership = GroupMember(group_id=group_id, user_id=u1, role=GroupRole.ADMIN.value)
     category = Category(id=1, code="FOOD", name="Ăn uống")
 
-    # Case 1: Commit thành công -> xóa đúng khóa analytics:group:{group_id}:{year}-{month} (theo UTC)
+    # Case 1: Commit thành công -> xóa đúng khóa báo cáo tháng UTC.
     # 2026-02-01T02:00:00+07:00 == 2026-01-31T19:00:00Z -> tháng UTC là 2026-01
     db_ok = MagicMock()
     db_ok.scalar.side_effect = [membership, category]
@@ -295,7 +295,7 @@ def test_create_expense_invalidates_redis_analytics_key_only_after_commit() -> N
     )
 
     expected_key = build_monthly_analytics_cache_key(group_id, 2026, 1)
-    assert expected_key == f"analytics:group:{group_id}:2026-01"
+    assert expected_key == f"analytics:group:{group_id}:monthly:2026:01"
     mock_redis_ok.delete.assert_called_once_with(expected_key)
 
     # Case 2: Commit thất bại -> rollback và TUYỆT ĐỐI KHÔNG xóa cache Redis

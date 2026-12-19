@@ -29,3 +29,7 @@ python -m cli.benchmark_expenses --base-url http://127.0.0.1:8000 --requests 100
 ```
 
 Lệnh chạy `EXPLAIN (ANALYZE, BUFFERS)` cho SQL đếm và lấy trang do service tạo. Hai bộ lọc dùng cùng cửa sổ thời gian (mặc định 180 ngày, đổi bằng `--days`), với và không có điều kiện người trả tiền. Lệnh đo p95 bằng HTTP thật với Bearer token của thành viên benchmark, và trả mã lỗi nếu truy vấn trang thiếu chỉ mục dự kiến, có `Seq Scan` trên bảng `expenses` hoặc p95 từ 100 ms trở lên.
+
+## Epic 5
+
+[Benchmark hiệu năng trên 200.000 khoản chi](docs/05-performance-benchmark.md) ghi lại thời gian seed, kế hoạch truy vấn trước và sau khi dùng chỉ mục, cùng độ trễ API p95.

@@ -24,7 +24,9 @@ def _plan_nodes(node: dict) -> Iterator[dict]:
         yield from _plan_nodes(child)
 
 
-def _explain_queries(engine: Engine, group_id, user_id, filters) -> list[tuple[str, dict]]:
+def _explain_queries(
+    engine: Engine, group_id, user_id, filters, *, sequential_baseline: bool = False
+) -> list[tuple[str, dict]]:
     from app.services.expense_service import list_group_expenses
 
     queries = []
@@ -42,6 +44,10 @@ def _explain_queries(engine: Engine, group_id, user_id, filters) -> list[tuple[s
             event.remove(connection, "before_cursor_execute", capture)
         if not result.items or {kind for _, _, kind in queries} != {"page", "count"}:
             raise ValueError("Expected nonempty data and both count/page queries. Run the seeder first.")
+        if sequential_baseline:
+            connection.exec_driver_sql("SET LOCAL enable_indexscan = off")
+            connection.exec_driver_sql("SET LOCAL enable_indexonlyscan = off")
+            connection.exec_driver_sql("SET LOCAL enable_bitmapscan = off")
         return [
             (kind, connection.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}", params).scalar_one()[0])
             for sql, params, kind in queries
@@ -58,6 +64,11 @@ def _print_plans(plans: list[tuple[str, dict]], expected_index: str) -> bool:
             f'{node["Node Type"]} on {node["Index Name"]}'
             for node in nodes if "Index Name" in node
         ]
+        scans.extend(
+            "Seq Scan on expenses"
+            for node in nodes
+            if node["Node Type"] == "Seq Scan" and node.get("Relation Name") == "expenses"
+        )
         has_expense_seq_scan |= any(
             node["Node Type"] == "Seq Scan" and node.get("Relation Name") == "expenses"
             for node in nodes
@@ -98,6 +109,10 @@ def main() -> int:
     parser.add_argument(
         "--days", type=int, default=180, help="Length of the shared date filter (default: 180)."
     )
+    parser.add_argument(
+        "--compare-sequential", action="store_true",
+        help="Also explain the same SQL with index scans disabled in the EXPLAIN transaction.",
+    )
     args = parser.parse_args()
     if args.requests < 1 or args.warmup < 0:
         parser.error("--requests must be positive and --warmup cannot be negative.")
@@ -137,7 +152,15 @@ def main() -> int:
                 ("Group + payer + date", {"user_id": user_id}, "idx_expenses_paid_by_date"),
             ):
                 print(name)
-                plans = _explain_queries(engine, group_id, user_id, {**period, **filters})
+                query_filters = {**period, **filters}
+                if args.compare_sequential:
+                    print("  Baseline (index scans disabled for EXPLAIN):")
+                    before = _explain_queries(
+                        engine, group_id, user_id, query_filters, sequential_baseline=True
+                    )
+                    _print_plans(before, expected_index)
+                    print("  After (default planner):")
+                plans = _explain_queries(engine, group_id, user_id, query_filters)
                 index_ok = _print_plans(plans, expected_index)
                 p95 = _measure_http(client, path, {**params, **filters}, args.warmup, args.requests)
                 print(f"  HTTP p95: {p95:.2f} ms; expected page index: {expected_index}; matched: {index_ok}")

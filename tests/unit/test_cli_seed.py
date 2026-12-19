@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal
 from itertools import pairwise
 from uuid import UUID
 
@@ -71,3 +72,31 @@ def test_benchmark_record_ids_are_ordered_in_each_insert_stream():
     assert all(left < right for left, right in pairwise(ids))
     assert UUID(int=second) not in ids
     assert all(identifier.version == 8 for identifier in ids)
+
+
+@pytest.mark.parametrize(
+    ("count", "batch_size", "sizes"), [(12, 5, [5, 5, 2]), (10, 5, [5, 5]), (0, 5, [])],
+)
+def test_seed_batch_ranges_generate_exact_counts_without_exceeding_batch_size(count, batch_size, sizes):
+    from cli.seed import _batch_ranges
+
+    batches = list(_batch_ranges(count, batch_size))
+
+    assert [len(batch) for batch in batches] == sizes
+    assert [index for batch in batches for index in batch] == list(range(count))
+
+
+@pytest.mark.parametrize(
+    ("cents", "expected"), [
+        (100_000, ("1000.00", "500.00", "500.00")),
+        (100_001, ("1000.01", "500.01", "500.00")),
+    ],
+)
+def test_seed_split_gives_an_odd_cent_to_the_payer(cents, expected):
+    from cli.seed import _expense_amounts
+
+    total, payer, participant = _expense_amounts(cents)
+
+    assert (total, payer, participant) == tuple(Decimal(value) for value in expected)
+    assert payer + participant == total
+    assert all(value.as_tuple().exponent == -2 for value in (total, payer, participant))

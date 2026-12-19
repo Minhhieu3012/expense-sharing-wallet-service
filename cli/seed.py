@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from csv import writer
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -206,6 +206,17 @@ def _record_id_prefix() -> int:
     return (random_id & ~0xFFFFFF & ~(0xF << 76)) | (8 << 76)
 
 
+def _batch_ranges(count: int, batch_size: int) -> Iterator[range]:
+    for start in range(0, count, batch_size):
+        yield range(start, min(start + batch_size, count))
+
+
+def _expense_amounts(cents: int) -> tuple[Decimal, Decimal, Decimal]:
+    total = Decimal(cents).scaleb(-2)
+    participant = Decimal(cents // 2).scaleb(-2)
+    return total, total - participant, participant
+
+
 def seed_expenses(
     connection: Connection,
     count: int,
@@ -240,17 +251,16 @@ def seed_expenses(
     copy_groups = [(group_id.hex, [user_id.hex for user_id in members]) for group_id, members in eligible_groups]
     expense_prefix, split_prefix = _record_id_prefix(), _record_id_prefix()
     with connection.connection.cursor() as cursor:
-        for offset in range(0, count, batch_size):
-            batch_end = min(offset + batch_size, count)
+        for batch in _batch_ranges(count, batch_size):
             with StringIO() as expenses, StringIO() as splits:
                 expense_rows, split_rows = writer(expenses), writer(splits)
-                for index in range(offset, batch_end):
+                for index in batch:
                     group_id, members = rng.choice(copy_groups)
                     payer_id, participant_id = rng.sample(members, 2)
                     expense_id = f"{expense_prefix + index:032x}"
-                    cents = rng.randrange(100_000, 100_000_000)
-                    amount = Decimal(cents).scaleb(-2)
-                    participant_share = Decimal(cents // 2).scaleb(-2)
+                    amount, payer_share, participant_share = _expense_amounts(
+                        rng.randrange(100_000, 100_000_000)
+                    )
                     month_start, month_seconds = month_windows[index % len(month_windows)]
                     expense_date = month_start + timedelta(seconds=rng.randrange(month_seconds))
                     expense_rows.writerow((
@@ -259,7 +269,7 @@ def seed_expenses(
                     ))
                     split_id = split_prefix + index * 2
                     split_rows.writerow(
-                        (f"{split_id:032x}", expense_id, payer_id, amount - participant_share)
+                        (f"{split_id:032x}", expense_id, payer_id, payer_share)
                     )
                     split_rows.writerow(
                         (f"{split_id + 1:032x}", expense_id, participant_id, participant_share)
@@ -268,17 +278,16 @@ def seed_expenses(
                 splits.seek(0)
                 cursor.copy_expert(EXPENSE_COPY, expenses)
                 # Giữ số dòng phần chia trong mỗi lệnh COPY không vượt quá cỡ lô.
-                split_count = (batch_end - offset) * 2
-                for split_offset in range(0, split_count, batch_size):
+                for split_range in _batch_ranges(len(batch) * 2, batch_size):
                     with StringIO() as split_batch:
                         split_batch.writelines(
                             splits.readline()
-                            for _ in range(min(batch_size, split_count - split_offset))
+                            for _ in split_range
                         )
                         split_batch.seek(0)
                         cursor.copy_expert(SPLIT_COPY, split_batch)
             if progress is not None:
-                progress(batch_end, count)
+                progress(batch.stop, count)
     return _seed_settlements(connection, eligible_groups, rng)
 
 

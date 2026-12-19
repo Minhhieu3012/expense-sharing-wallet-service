@@ -13,18 +13,21 @@ from time import perf_counter
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from psycopg2 import Error as PsycopgError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from app.models import Category, Group, GroupMember, User, Wallet
+from app.models import Category, Group, GroupMember, LedgerTransaction, Settlement, User, Wallet
 
 MIN_EXPENSES = 200_000
 MAX_EXPENSES = 500_000
 DEFAULT_BATCH_SIZE = 5_000
 GROUP_COUNT = 20
 MEMBERS_PER_GROUP = 5
+EXPENSE_MONTHS = 12
+MAX_SEEDED_PAYMENT = Decimal("1000.00")
 DATASET_NAMESPACE = uuid5(NAMESPACE_URL, "expense-sharing-wallet-service/benchmark")
 
 EXPENSE_COPY = """
@@ -66,7 +69,7 @@ def _seed_base(connection: Connection, group_ids: list[UUID]) -> None:
             user_id = uuid5(DATASET_NAMESPACE, f"user:{group_number}:{member_number}")
             users.append({
                 "id": user_id,
-                "email": f"group-{group_number}-member-{member_number}@benchmark.example",
+                "email": f"{user_id}@benchmark.example",
                 "full_name": f"Benchmark {group_number} / {member_number}",
                 "password_hash": "!benchmark-user",
             })
@@ -95,8 +98,107 @@ def _seed_base(connection: Connection, group_ids: list[UUID]) -> None:
     )
 
 
-def seed_expenses(connection: Connection, count: int, batch_size: int, *, seed_base: bool) -> None:
-    """Nạp khoản chi và phần chia theo lô trong transaction của caller."""
+def _expense_month_windows(now: datetime) -> list[tuple[datetime, int]]:
+    end = now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    windows = []
+    for _ in range(EXPENSE_MONTHS):
+        start = (end - timedelta(days=1)).replace(day=1)
+        windows.append((start, (end - start).days * 86_400))
+        end = start
+    return list(reversed(windows))
+
+
+def _seed_settlements(
+    connection: Connection, groups: list[tuple[UUID, list[UUID]]], rng: Random
+) -> tuple[int, int]:
+    from app.services.group_balances_service import get_group_balances
+    from app.services.wallet_service import MAX_WALLET_BALANCE
+
+    user_ids = sorted({user_id for _, members in groups for user_id in members})
+    wallet_rows = connection.execute(
+        select(Wallet.user_id, Wallet.id, Wallet.balance)
+        .where(Wallet.user_id.in_(user_ids))
+        .order_by(Wallet.user_id)
+        .with_for_update()
+    ).all()
+    wallet_ids = {row.user_id: row.id for row in wallet_rows}
+    balances = {row.user_id: row.balance for row in wallet_rows}
+    if len(wallet_ids) != len(user_ids):
+        raise ValueError("Benchmark members are missing wallets. Run again with --seed-base.")
+
+    payments, ledger = [], []
+    changed_users: set[UUID] = set()
+    now = datetime.now(timezone.utc)
+
+    def record_entry(
+        user_id: UUID,
+        transaction_type: str,
+        amount: Decimal,
+        after: Decimal,
+        reference_id: UUID | None,
+        created_at: datetime,
+    ) -> None:
+        ledger.append({
+            "wallet_id": wallet_ids[user_id],
+            "transaction_type": transaction_type,
+            "amount": amount,
+            "balance_before": balances[user_id],
+            "balance_after": after,
+            "reference_id": reference_id,
+            "created_at": created_at,
+        })
+        balances[user_id] = after
+        changed_users.add(user_id)
+
+    with Session(bind=connection, join_transaction_mode="rollback_only") as db:
+        for group_id, members in groups:
+            report = get_group_balances(db, group_id, members[0])
+            eligible = [
+                debt for debt in report.debts
+                if debt.from_user.id in members and debt.to_user.id in members
+                and balances[debt.to_user.id] < MAX_WALLET_BALANCE
+            ]
+            if not eligible:
+                continue
+            debt = rng.choice(eligible)
+            payer, payee = debt.from_user.id, debt.to_user.id
+            amount = min(debt.amount, MAX_SEEDED_PAYMENT, MAX_WALLET_BALANCE - balances[payee])
+            settlement_id = uuid4()
+            settled_at = now + timedelta(microseconds=2 * len(payments) + 1)
+            if balances[payer] < amount:
+                record_entry(
+                    payer, "DEPOSIT", amount - balances[payer], amount, None,
+                    settled_at - timedelta(microseconds=1),
+                )
+            payments.append({
+                "id": settlement_id,
+                "group_id": group_id,
+                "payer_user_id": payer,
+                "payee_user_id": payee,
+                "amount": amount,
+                "note": "Benchmark settlement",
+                "settled_at": settled_at,
+            })
+            record_entry(payer, "SETTLEMENT_OUT", amount, balances[payer] - amount, settlement_id, settled_at)
+            record_entry(payee, "SETTLEMENT_IN", amount, balances[payee] + amount, settlement_id, settled_at)
+
+    if payments:
+        connection.execute(insert(Settlement), payments)
+        connection.execute(insert(LedgerTransaction), ledger)
+        last_settled_at = now + timedelta(microseconds=2 * len(payments) - 1)
+        for user_id in sorted(changed_users):
+            connection.execute(
+                update(Wallet)
+                .where(Wallet.id == wallet_ids[user_id])
+                .values(balance=balances[user_id], updated_at=last_settled_at)
+            )
+    return len(payments), len(ledger)
+
+
+def seed_expenses(
+    connection: Connection, count: int, batch_size: int, *, seed_base: bool
+) -> tuple[int, int]:
+    """Nạp khoản chi, phần chia và một tập giao dịch trong transaction của caller."""
     if connection.dialect.name != "postgresql" or connection.dialect.driver != "psycopg2":
         raise ValueError("The seeder requires PostgreSQL with the psycopg2 driver.")
 
@@ -118,7 +220,7 @@ def seed_expenses(connection: Connection, count: int, batch_size: int, *, seed_b
         raise ValueError("No eligible benchmark groups. Run again with --seed-base.")
 
     rng = Random()
-    now = datetime.now(timezone.utc)
+    month_windows = _expense_month_windows(datetime.now(timezone.utc))
     with connection.connection.cursor() as cursor:
         for offset in range(0, count, batch_size):
             with StringIO() as expenses, StringIO() as splits:
@@ -127,19 +229,22 @@ def seed_expenses(connection: Connection, count: int, batch_size: int, *, seed_b
                     group_id, members = rng.choice(eligible_groups)
                     payer_id, participant_id = rng.sample(members, 2)
                     expense_id = uuid4()
-                    amount = Decimal(rng.randrange(1_000, 1_000_000))
-                    share = amount / 2
-                    expense_date = now - timedelta(seconds=rng.randrange(365 * 86_400))
+                    cents = rng.randrange(100_000, 100_000_000)
+                    amount = Decimal(cents).scaleb(-2)
+                    participant_share = Decimal(cents // 2).scaleb(-2)
+                    month_start, month_seconds = month_windows[index % len(month_windows)]
+                    expense_date = month_start + timedelta(seconds=rng.randrange(month_seconds))
                     expense_rows.writerow((
                         expense_id, group_id, payer_id, payer_id, rng.choice(category_ids),
                         f"Benchmark expense {index + 1}", amount, "EQUAL", expense_date,
                     ))
-                    split_rows.writerow((expense_id, payer_id, share))
-                    split_rows.writerow((expense_id, participant_id, share))
+                    split_rows.writerow((expense_id, payer_id, amount - participant_share))
+                    split_rows.writerow((expense_id, participant_id, participant_share))
                 expenses.seek(0)
                 splits.seek(0)
                 cursor.copy_expert(EXPENSE_COPY, expenses)
                 cursor.copy_expert(SPLIT_COPY, splits)
+    return _seed_settlements(connection, eligible_groups, rng)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,7 +254,9 @@ def main(argv: list[str] | None = None) -> int:
     started = perf_counter()
     try:
         with engine.begin() as connection:
-            seed_expenses(connection, args.count, args.batch_size, seed_base=args.seed_base)
+            payment_count, ledger_count = seed_expenses(
+                connection, args.count, args.batch_size, seed_base=args.seed_base
+            )
     except ValueError as error:
         print(f"Error: {error}")
         return 1
@@ -158,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     elapsed = perf_counter() - started
     print(f"Inserted {args.count:,} expenses and {args.count * 2:,} splits in {elapsed:.2f}s.")
+    print(f"Inserted {payment_count:,} settlements and {ledger_count:,} ledger entries.")
     return 0
 
 

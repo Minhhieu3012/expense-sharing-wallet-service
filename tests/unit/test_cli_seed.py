@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -45,3 +46,15 @@ def test_cli_help_can_be_printed_on_a_windows_legacy_console():
     assert "--count" in result.stdout
     assert "--batch-size" in result.stdout
     assert "--seed-base" in result.stdout
+
+
+def test_expense_month_windows_cover_twelve_completed_utc_months():
+    from cli.seed import _expense_month_windows
+
+    now = datetime(2028, 3, 20, 12, tzinfo=timezone.utc)
+    windows = _expense_month_windows(now)
+
+    assert len(windows) == 12
+    assert windows[0][0] == datetime(2027, 3, 1, tzinfo=timezone.utc)
+    assert windows[-1] == (datetime(2028, 2, 1, tzinfo=timezone.utc), 29 * 86_400)
+    assert all(start.day == 1 and start.hour == 0 for start, _ in windows)

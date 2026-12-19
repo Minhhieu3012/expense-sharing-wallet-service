@@ -15,3 +15,17 @@ python -m cli.seed --count 300000 --batch-size 10000
 `--count` nhận từ 200.000 đến 500.000 khoản chi cho mỗi lần chạy. `--batch-size` mặc định là 5.000. `--seed-base` khởi tạo 20 nhóm benchmark, mỗi nhóm có 5 người dùng và ví tương ứng. Các lần chạy sau có thể dùng lại dữ liệu nền đã tạo.
 
 Các khoản chi được phân bổ đều qua 12 tháng UTC đã hoàn tất. Mỗi khoản chi có hai phần chia. Seeder cũng tạo tối đa một thanh toán mẫu cho mỗi nhóm có công nợ, cùng các dòng sổ cái tương ứng. Khi ví người trả thiếu tiền, seeder ghi một dòng nạp tiền trước giao dịch thanh toán.
+
+CLI in tiến độ sau mỗi lô, thời gian đến lúc commit và tổng thời gian sau khi chạy `ANALYZE`.
+
+### Đo API danh sách khoản chi
+
+Khởi động API và chạy lệnh đo với cùng `DATABASE_URL` benchmark.
+
+```sh
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+# Chạy ở terminal khác
+python -m cli.benchmark_expenses --base-url http://127.0.0.1:8000 --requests 100 --warmup 10
+```
+
+Lệnh chạy `EXPLAIN (ANALYZE, BUFFERS)` cho SQL đếm và lấy trang do service tạo. Hai bộ lọc dùng cùng cửa sổ thời gian (mặc định 180 ngày, đổi bằng `--days`), với và không có điều kiện người trả tiền. Lệnh đo p95 bằng HTTP thật với Bearer token của thành viên benchmark, và trả mã lỗi nếu truy vấn trang thiếu chỉ mục dự kiến, có `Seq Scan` trên bảng `expenses` hoặc p95 từ 100 ms trở lên.

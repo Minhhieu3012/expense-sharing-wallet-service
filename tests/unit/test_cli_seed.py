@@ -2,6 +2,8 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from itertools import pairwise
+from uuid import UUID
 
 import pytest
 
@@ -58,3 +60,14 @@ def test_expense_month_windows_cover_twelve_completed_utc_months():
     assert windows[0][0] == datetime(2027, 3, 1, tzinfo=timezone.utc)
     assert windows[-1] == (datetime(2028, 2, 1, tzinfo=timezone.utc), 29 * 86_400)
     assert all(start.day == 1 and start.hour == 0 for start, _ in windows)
+
+
+def test_benchmark_record_ids_are_ordered_in_each_insert_stream():
+    from cli.seed import _record_id_prefix
+
+    first = _record_id_prefix()
+    second = _record_id_prefix()
+    ids = [UUID(int=first + index) for index in (0, 4999, 5000, 199999)]
+    assert all(left < right for left, right in pairwise(ids))
+    assert UUID(int=second) not in ids
+    assert all(identifier.version == 8 for identifier in ids)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Callable
 from csv import writer
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -13,7 +14,7 @@ from time import perf_counter
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from psycopg2 import Error as PsycopgError
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
@@ -37,8 +38,12 @@ COPY expenses (
 ) FROM STDIN WITH (FORMAT CSV)
 """
 SPLIT_COPY = """
-COPY expense_splits (expense_id, user_id, amount) FROM STDIN WITH (FORMAT CSV)
+COPY expense_splits (id, expense_id, user_id, amount) FROM STDIN WITH (FORMAT CSV)
 """
+ANALYZE_TABLES = text(
+    "ANALYZE expenses, expense_splits, settlements, ledger_transactions, "
+    "groups, group_members, users, wallets, categories"
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -195,8 +200,19 @@ def _seed_settlements(
     return len(payments), len(ledger)
 
 
+def _record_id_prefix() -> int:
+    # UUIDv8 dành cho dữ liệu giả lập: giữ variant RFC và chừa 24 bit cuối để ghi tuần tự vào B-tree.
+    random_id = uuid4().int
+    return (random_id & ~0xFFFFFF & ~(0xF << 76)) | (8 << 76)
+
+
 def seed_expenses(
-    connection: Connection, count: int, batch_size: int, *, seed_base: bool
+    connection: Connection,
+    count: int,
+    batch_size: int,
+    *,
+    seed_base: bool,
+    progress: Callable[[int, int], None] | None = None,
 ) -> tuple[int, int]:
     """Nạp khoản chi, phần chia và một tập giao dịch trong transaction của caller."""
     if connection.dialect.name != "postgresql" or connection.dialect.driver != "psycopg2":
@@ -221,14 +237,17 @@ def seed_expenses(
 
     rng = Random()
     month_windows = _expense_month_windows(datetime.now(timezone.utc))
+    copy_groups = [(group_id.hex, [user_id.hex for user_id in members]) for group_id, members in eligible_groups]
+    expense_prefix, split_prefix = _record_id_prefix(), _record_id_prefix()
     with connection.connection.cursor() as cursor:
         for offset in range(0, count, batch_size):
+            batch_end = min(offset + batch_size, count)
             with StringIO() as expenses, StringIO() as splits:
                 expense_rows, split_rows = writer(expenses), writer(splits)
-                for index in range(offset, min(offset + batch_size, count)):
-                    group_id, members = rng.choice(eligible_groups)
+                for index in range(offset, batch_end):
+                    group_id, members = rng.choice(copy_groups)
                     payer_id, participant_id = rng.sample(members, 2)
-                    expense_id = uuid4()
+                    expense_id = f"{expense_prefix + index:032x}"
                     cents = rng.randrange(100_000, 100_000_000)
                     amount = Decimal(cents).scaleb(-2)
                     participant_share = Decimal(cents // 2).scaleb(-2)
@@ -238,12 +257,28 @@ def seed_expenses(
                         expense_id, group_id, payer_id, payer_id, rng.choice(category_ids),
                         f"Benchmark expense {index + 1}", amount, "EQUAL", expense_date,
                     ))
-                    split_rows.writerow((expense_id, payer_id, amount - participant_share))
-                    split_rows.writerow((expense_id, participant_id, participant_share))
+                    split_id = split_prefix + index * 2
+                    split_rows.writerow(
+                        (f"{split_id:032x}", expense_id, payer_id, amount - participant_share)
+                    )
+                    split_rows.writerow(
+                        (f"{split_id + 1:032x}", expense_id, participant_id, participant_share)
+                    )
                 expenses.seek(0)
                 splits.seek(0)
                 cursor.copy_expert(EXPENSE_COPY, expenses)
-                cursor.copy_expert(SPLIT_COPY, splits)
+                # Giữ số dòng phần chia trong mỗi lệnh COPY không vượt quá cỡ lô.
+                split_count = (batch_end - offset) * 2
+                for split_offset in range(0, split_count, batch_size):
+                    with StringIO() as split_batch:
+                        split_batch.writelines(
+                            splits.readline()
+                            for _ in range(min(batch_size, split_count - split_offset))
+                        )
+                        split_batch.seek(0)
+                        cursor.copy_expert(SPLIT_COPY, split_batch)
+            if progress is not None:
+                progress(batch_end, count)
     return _seed_settlements(connection, eligible_groups, rng)
 
 
@@ -252,10 +287,18 @@ def main(argv: list[str] | None = None) -> int:
     from app.core.database import engine
 
     started = perf_counter()
+
+    def log_progress(loaded: int, total: int) -> None:
+        print(
+            f"COPY progress: {loaded:,}/{total:,} expenses in {perf_counter() - started:.2f}s",
+            flush=True,
+        )
+
     try:
         with engine.begin() as connection:
             payment_count, ledger_count = seed_expenses(
-                connection, args.count, args.batch_size, seed_base=args.seed_base
+                connection, args.count, args.batch_size, seed_base=args.seed_base,
+                progress=log_progress,
             )
     except ValueError as error:
         print(f"Error: {error}")
@@ -266,6 +309,13 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = perf_counter() - started
     print(f"Inserted {args.count:,} expenses and {args.count * 2:,} splits in {elapsed:.2f}s.")
     print(f"Inserted {payment_count:,} settlements and {ledger_count:,} ledger entries.")
+    try:
+        with engine.begin() as connection:
+            connection.execute(ANALYZE_TABLES)
+    except SQLAlchemyError as error:
+        print(f"Seed committed, but ANALYZE failed ({type(error).__name__}).")
+        return 1
+    print(f"ANALYZE complete. Total elapsed: {perf_counter() - started:.2f}s.")
     return 0
 
 

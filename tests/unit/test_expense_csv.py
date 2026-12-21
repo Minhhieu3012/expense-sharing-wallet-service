@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from app.core.enums import SplitType
-from cli.expense_csv import REQUIRED_COLUMNS, ExpenseCsvError, read_expense_rows
+from cli.expense_csv import (
+    REQUIRED_COLUMNS,
+    CsvRowError,
+    ExpenseCsvError,
+    iter_expense_records,
+    read_expense_rows,
+)
 
 GROUP_ID = "11111111-1111-4111-8111-111111111111"
 
@@ -57,6 +63,35 @@ def test_parser_rejects_a_missing_required_column(tmp_path):
 
     with pytest.raises(ExpenseCsvError, match="expenses.csv:1: Missing required columns: splits_detail"):
         list(read_expense_rows(path))
+
+
+def test_parser_reports_bad_email_and_short_record_then_resumes(tmp_path):
+    path = tmp_path / "expenses.csv"
+    with path.open("w", encoding="utf-8", newline="") as target:
+        writer = csv.writer(target)
+        writer.writerow(REQUIRED_COLUMNS)
+        writer.writerow([
+            GROUP_ID, "First\ncontinued", "10.00", "a@example.com", "FOOD",
+            "2026-12-01", "EQUAL", "a@example.com",
+        ])
+        writer.writerow([
+            GROUP_ID, "Bad email", "10.00", "a@example.com", "FOOD",
+            "2026-12-01", "EQUAL", "missing-domain",
+        ])
+        writer.writerow([GROUP_ID, "Too few columns"])
+        writer.writerow([
+            GROUP_ID, "Last", "10.00", "a@example.com", "FOOD",
+            "2026-12-01", "EXACT", "a@example.com:10.00",
+        ])
+
+    first, bad_email, short_record, last = iter_expense_records(path)
+
+    assert first.line_number == 2 and first.title == "First\ncontinued"
+    assert isinstance(bad_email, CsvRowError)
+    assert bad_email.line_number == 4 and "valid email" in bad_email.reason
+    assert isinstance(short_record, CsvRowError)
+    assert short_record.line_number == 5 and "Expected 8 columns" in short_record.reason
+    assert last.line_number == 6 and last.splits[0].amount == Decimal("10.00")
 
 
 @pytest.mark.parametrize(

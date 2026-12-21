@@ -1,0 +1,4 @@
+group_id,title,total_amount,paid_by_email,category_code,expense_date,split_type,splits_detail
+11111111-1111-4111-8111-111111111111,"Ăn trưa, cả nhóm",300000.01,an@example.com,FOOD,2026-12-01T12:30:00+07:00,EQUAL,an@example.com;binh@example.com;chi@example.com
+11111111-1111-4111-8111-111111111111,Vé xe đi Đà Lạt,200000.00,binh@example.com,TRANSPORT,2026-12-02T08:00:00+07:00,EXACT,binh@example.com:120000.00;an@example.com:80000.00
+11111111-1111-4111-8111-111111111111,Tiền phòng cuối tuần,500000.00,chi@example.com,ACCOMMODATION,2026-12-03T15:00:00+07:00,PERCENTAGE,chi@example.com:60.00;binh@example.com:40.00

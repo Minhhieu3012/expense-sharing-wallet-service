@@ -1,3 +1,4 @@
+import csv
 import os
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
+from app.core import database
 from app.core.database import get_db
 from app.core.redis import redis_client
 from app.main import app
@@ -28,6 +30,8 @@ from app.models import (
     Wallet,
 )
 from app.services.expense_service import build_monthly_analytics_cache_key
+from cli.expense_csv import REQUIRED_COLUMNS
+from cli.import_expenses import main as import_expenses_cli
 
 TEST_EMAIL_DOMAIN = "@expense-create-test.example.com"
 
@@ -202,6 +206,159 @@ def _get_food_category_id(engine: Engine) -> int:
         category_id = session.scalar(select(Category.id).where(Category.code == "FOOD"))
         assert category_id is not None
         return category_id
+
+
+def test_csv_import_cli_rolls_back_each_failed_row_and_invalidates_only_committed_months(
+    expense_test_env, tmp_path, monkeypatch, capsys,
+) -> None:
+    client, engine, redis_keys = expense_test_env
+    group, payer, member, _ = _setup_group_with_members(client, prefix="csv")
+    outsider = _register_and_login(client, prefix="csv.outsider", full_name="Ngoài nhóm")
+    payer_email = payer["email"]
+    member_email = member["email"]
+    month_keys = {
+        month: build_monthly_analytics_cache_key(uuid.UUID(group), 2026, month)
+        for month in (10, 11, 12)
+    }
+    redis_keys.extend(month_keys.values())
+    for key in month_keys.values():
+        redis_client.set(key, "cached", ex=900)
+
+    path = tmp_path / "expenses.csv"
+    with path.open("w", encoding="utf-8", newline="") as source:
+        writer = csv.writer(source)
+        writer.writerow(REQUIRED_COLUMNS)
+        writer.writerows([
+            (group, "First", "12.01", payer_email, "FOOD", "2026-10-08", "EQUAL", f"{payer_email};{member_email}"),
+            (group, "Bad decimal", "nope", payer_email, "FOOD", "2026-12-08", "EQUAL", payer_email),
+            (group, "Bad split insert", "12.00", payer_email, "FOOD", "2026-12-08", "EQUAL", payer_email),
+            (group, "Non-member", "12.00", payer_email, "FOOD", "2026-12-08", "EQUAL", outsider["email"]),
+            (group, "Unknown category", "12.00", payer_email, "BAD_CODE", "2026-12-08", "EQUAL", payer_email),
+            (group, "Bad total", "12.00", payer_email, "FOOD", "2026-12-08", "EXACT", f"{payer_email}:11.00"),
+            (group, "Bad email", "12.00", "not-an-email", "FOOD", "2026-12-08", "EQUAL", payer_email),
+            (group, "Unknown email", "12.00", payer_email, "FOOD", "2026-12-08", "EQUAL", "missing@example.com"),
+            (group, "Bad percentage", "12.00", payer_email, "FOOD", "2026-12-08", "PERCENTAGE", f"{payer_email}:90.00"),
+            (group, "Last", "12.00", payer_email, "FOOD", "2026-11-08", "PERCENTAGE", f"{payer_email}:25.00;{member_email}:75.00"),
+        ])
+
+    def reject_one_split(mapper, connection, target):
+        title = connection.scalar(select(Expense.title).where(Expense.id == target.expense_id))
+        if title == "Bad split insert":
+            target.amount = Decimal("-1.00")
+
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    event.listen(ExpenseSplit, "before_insert", reject_one_split)
+    try:
+        assert import_expenses_cli([str(path), "--dry-run"]) == 1
+        dry_output = capsys.readouterr().out
+        assert "Tổng số dòng đọc: 10" in dry_output
+        assert "Số dòng thành công: 3" in dry_output
+        with Session(engine) as session:
+            assert not session.scalars(select(Expense.id).where(Expense.group_id == uuid.UUID(group))).all()
+        assert redis_client.exists(*month_keys.values()) == 3
+
+        assert import_expenses_cli([str(path)]) == 1
+    finally:
+        event.remove(ExpenseSplit, "before_insert", reject_one_split)
+
+    output = capsys.readouterr().out
+    assert "Tổng số dòng đọc: 10" in output
+    assert "Số dòng thành công: 2" in output
+    assert "Số dòng thất bại: 8" in output
+    assert all(f"Dòng {line}:" in output for line in range(3, 11))
+    assert "Dòng 4: Vi phạm ràng buộc PostgreSQL" in output
+    assert "Dòng 6: Không tìm thấy danh mục BAD_CODE." in output
+    assert "Dòng 8: paid_by_email must contain a valid email address." in output
+    assert "Dòng 9: Không tìm thấy người dùng: missing@example.com." in output
+    with Session(engine) as session:
+        expenses = {item.title: item for item in session.scalars(
+            select(Expense).where(Expense.group_id == uuid.UUID(group))
+        )}
+        assert set(expenses) == {"First", "Last"}
+        for item, payer_amount in ((expenses["First"], "6.01"), (expenses["Last"], "3.00")):
+            assert item.created_by_user_id == item.paid_by_user_id == uuid.UUID(payer["id"])
+            assert sum(split.amount for split in item.splits) == item.total_amount
+            assert {split.user_id: split.amount for split in item.splits}[item.paid_by_user_id] == Decimal(payer_amount)
+    assert redis_client.exists(month_keys[10], month_keys[11]) == 0
+    assert redis_client.get(month_keys[12]) == "cached"
+
+
+def test_csv_import_cli_persists_all_three_modes(expense_test_env, tmp_path, monkeypatch, capsys):
+    client, engine, redis_keys = expense_test_env
+    group, payer, member, _ = _setup_group_with_members(client, prefix="csv-success")
+    group_id = uuid.UUID(group)
+    payer_id = uuid.UUID(payer["id"])
+    member_id = uuid.UUID(member["id"])
+    payer_email, member_email = payer["email"], member["email"]
+    key = build_monthly_analytics_cache_key(group_id, 2026, 12)
+    redis_keys.append(key)
+    redis_client.set(key, "cached", ex=900)
+
+    path = tmp_path / "all-modes.csv"
+    with path.open("w", encoding="utf-8", newline="") as source:
+        writer = csv.writer(source)
+        writer.writerow(REQUIRED_COLUMNS)
+        for mode, detail in (
+            ("EQUAL", f"{payer_email};{member_email}"),
+            ("EXACT", f"{payer_email}:8.00;{member_email}:12.00"),
+            ("PERCENTAGE", f"{payer_email}:30.00;{member_email}:70.00"),
+        ):
+            writer.writerow([group, mode, "20.00", payer_email, "FOOD", "2026-12-01", mode, detail])
+
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    assert import_expenses_cli([str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "Tổng số dòng đọc: 3" in output
+    assert "Số dòng thành công: 3" in output
+    assert "Số dòng thất bại: 0" in output
+    with Session(engine) as session:
+        expenses = {row.split_type: row for row in session.scalars(
+            select(Expense).where(Expense.group_id == group_id)
+        )}
+        assert set(expenses) == {"EQUAL", "EXACT", "PERCENTAGE"}
+        for mode, payer_share, member_share in (
+            ("EQUAL", "10.00", "10.00"),
+            ("EXACT", "8.00", "12.00"),
+            ("PERCENTAGE", "6.00", "14.00"),
+        ):
+            expense = expenses[mode]
+            assert expense.paid_by_user_id == payer_id
+            assert sum(split.amount for split in expense.splits) == expense.total_amount == Decimal("20.00")
+            assert {split.user_id: split.amount for split in expense.splits} == {
+                payer_id: Decimal(payer_share), member_id: Decimal(member_share),
+            }
+        assert {split.user_id: split.percentage for split in expenses["PERCENTAGE"].splits} == {
+            payer_id: Decimal("30.00"), member_id: Decimal("70.00"),
+        }
+    assert not redis_client.exists(key)
+
+
+@pytest.mark.parametrize("bad_header", [True, False], ids=["bad-header", "missing-file"])
+def test_csv_import_cli_reports_file_errors_without_writes(
+    expense_test_env, tmp_path, monkeypatch, capsys, bad_header,
+):
+    _, engine, redis_keys = expense_test_env
+    group_id = uuid.uuid4()
+    key = build_monthly_analytics_cache_key(group_id, 2026, 12)
+    redis_keys.append(key)
+    redis_client.set(key, "cached", ex=900)
+    path = tmp_path / "unreadable.csv"
+    if bad_header:
+        path.write_text("title,total_amount\nLunch,12.00\n", encoding="utf-8")
+
+    with Session(engine) as session:
+        expenses_before = set(session.scalars(select(Expense.id)))
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    assert import_expenses_cli([str(path)]) == 1
+
+    output = capsys.readouterr().out
+    assert "Tổng số dòng đọc: 0" in output and "Số dòng thành công: 0" in output
+    assert "Lỗi tệp CSV:" in output and "unreadable.csv" in output
+    if bad_header:
+        assert "Missing required columns: group_id" in output
+    with Session(engine) as session:
+        assert set(session.scalars(select(Expense.id))) == expenses_before
+    assert redis_client.get(key) == "cached"
 
 
 # ============================================================================

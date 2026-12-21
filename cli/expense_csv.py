@@ -51,6 +51,12 @@ class ExpenseCsvError(ValueError):
     """Invalid CSV input with enough context to locate it in the source file."""
 
 
+@dataclass(frozen=True, slots=True)
+class CsvRowError:
+    line_number: int
+    reason: str
+
+
 def _parse_email(value: str, field_name: str) -> str:
     try:
         return normalize_email(EMAIL_ADAPTER.validate_python(value.strip()))
@@ -114,11 +120,10 @@ def _parse_row(row: dict[str, str], line_number: int) -> CsvExpenseRow:
     )
 
 
-def read_expense_rows(path: str | Path) -> Iterator[CsvExpenseRow]:
-    """Yield validated CSV records. Dates without a time represent midnight UTC."""
+def iter_expense_records(path: str | Path) -> Iterator[CsvExpenseRow | CsvRowError]:
+    """Stream records and report row errors without interrupting subsequent records."""
     with Path(path).open(encoding="utf-8-sig", newline="") as source:
         reader = csv.reader(source, strict=True)
-        line_number = 1
         try:
             header = [column.strip().lower() for column in next(reader, [])]
             if len(set(header)) != len(header):
@@ -126,9 +131,12 @@ def read_expense_rows(path: str | Path) -> Iterator[CsvExpenseRow]:
             missing = [column for column in REQUIRED_COLUMNS if column not in header]
             if missing:
                 raise ValueError(f"Missing required columns: {', '.join(missing)}.")
+        except (csv.Error, ValueError) as exc:
+            raise ExpenseCsvError(f"{path}:1: {exc}") from exc
 
-            while True:
-                line_number = reader.line_num + 1
+        while True:
+            line_number = reader.line_num + 1
+            try:
                 values = next(reader, None)
                 if values is None:
                     return
@@ -138,7 +146,17 @@ def read_expense_rows(path: str | Path) -> Iterator[CsvExpenseRow]:
                     raise ValueError(f"Expected {len(header)} columns, got {len(values)}.")
                 row = dict(zip(header, (value.strip() for value in values), strict=True))
                 yield _parse_row(row, line_number)
-        except InvalidOperation as exc:
-            raise ExpenseCsvError(f"{path}:{line_number}: Decimal value exceeds supported precision.") from exc
-        except (csv.Error, ValueError, OverflowError) as exc:
-            raise ExpenseCsvError(f"{path}:{line_number}: {exc}") from exc
+            except UnicodeError as exc:
+                raise ExpenseCsvError(f"{path}:{line_number}: Invalid UTF-8 input.") from exc
+            except InvalidOperation:
+                yield CsvRowError(line_number, "Decimal value exceeds supported precision.")
+            except (csv.Error, ValueError, OverflowError) as exc:
+                yield CsvRowError(line_number, str(exc))
+
+
+def read_expense_rows(path: str | Path) -> Iterator[CsvExpenseRow]:
+    """Yield parsed rows and raise on the first invalid record."""
+    for record in iter_expense_records(path):
+        if isinstance(record, CsvRowError):
+            raise ExpenseCsvError(f"{path}:{record.line_number}: {record.reason}")
+        yield record

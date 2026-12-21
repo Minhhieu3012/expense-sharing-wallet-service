@@ -33,3 +33,14 @@ Lệnh chạy `EXPLAIN (ANALYZE, BUFFERS)` cho SQL đếm và lấy trang do ser
 ## Epic 5
 
 [Benchmark hiệu năng trên 200.000 khoản chi](docs/05-performance-benchmark.md) ghi lại thời gian seed, kế hoạch truy vấn trước và sau khi dùng chỉ mục, cùng độ trễ API p95.
+
+### Nhập khoản chi từ CSV
+
+Cấu hình `DATABASE_URL` và `REDIS_URL`, sau đó thay UUID nhóm và email minh họa trong [sample_expenses.csv](sample_expenses.csv) bằng dữ liệu đã có trong hệ thống.
+
+```sh
+python -m cli.import_expenses sample_expenses.csv --dry-run
+python -m cli.import_expenses sample_expenses.csv
+```
+
+`--dry-run` đối chiếu thành viên, danh mục và quy tắc chia tiền mà không ghi DB hay xóa cache. CLI dùng người trả tiền làm người tạo khoản chi. Khi nhập thật, mỗi dòng hợp lệ được commit riêng và cache báo cáo của các cặp nhóm/tháng đã thay đổi được xóa cuối lần chạy. CLI trả mã thoát `1` nếu có lỗi. Khi chạy lại, chỉ đưa vào file các dòng chưa được lưu để tránh tạo khoản chi trùng.

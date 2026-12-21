@@ -1,3 +1,4 @@
+import csv
 import os
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
+from app.core import database
 from app.core.database import get_db
 from app.core.redis import redis_client
 from app.main import app
@@ -28,6 +30,8 @@ from app.models import (
     Wallet,
 )
 from app.services.expense_service import build_monthly_analytics_cache_key
+from cli.expense_csv import REQUIRED_COLUMNS
+from cli.import_expenses import main as import_expenses_cli
 
 TEST_EMAIL_DOMAIN = "@expense-create-test.example.com"
 
@@ -202,6 +206,75 @@ def _get_food_category_id(engine: Engine) -> int:
         category_id = session.scalar(select(Category.id).where(Category.code == "FOOD"))
         assert category_id is not None
         return category_id
+
+
+def test_csv_import_cli_rolls_back_each_failed_row_and_invalidates_only_committed_months(
+    expense_test_env, tmp_path, monkeypatch, capsys,
+) -> None:
+    client, engine, redis_keys = expense_test_env
+    group, payer, member, _ = _setup_group_with_members(client, prefix="csv")
+    outsider = _register_and_login(client, prefix="csv.outsider", full_name="Ngoài nhóm")
+    payer_email = payer["email"]
+    member_email = member["email"]
+    month_keys = {
+        month: build_monthly_analytics_cache_key(uuid.UUID(group), 2026, month)
+        for month in (10, 11, 12)
+    }
+    redis_keys.extend(month_keys.values())
+    for key in month_keys.values():
+        redis_client.set(key, "cached", ex=900)
+
+    path = tmp_path / "expenses.csv"
+    with path.open("w", encoding="utf-8", newline="") as source:
+        writer = csv.writer(source)
+        writer.writerow(REQUIRED_COLUMNS)
+        writer.writerows([
+            (group, "First", "12.01", payer_email, "FOOD", "2026-10-08", "EQUAL", f"{payer_email};{member_email}"),
+            (group, "Bad decimal", "nope", payer_email, "FOOD", "2026-12-08", "EQUAL", payer_email),
+            (group, "Bad split insert", "12.00", payer_email, "FOOD", "2026-12-08", "EQUAL", payer_email),
+            (group, "Non-member", "12.00", payer_email, "FOOD", "2026-12-08", "EQUAL", outsider["email"]),
+            (group, "Unknown category", "12.00", payer_email, "BAD_CODE", "2026-12-08", "EQUAL", payer_email),
+            (group, "Bad total", "12.00", payer_email, "FOOD", "2026-12-08", "EXACT", f"{payer_email}:11.00"),
+            (group, "Last", "12.00", payer_email, "FOOD", "2026-11-08", "PERCENTAGE", f"{payer_email}:25.00;{member_email}:75.00"),
+        ])
+
+    def reject_one_split(mapper, connection, target):
+        title = connection.scalar(select(Expense.title).where(Expense.id == target.expense_id))
+        if title == "Bad split insert":
+            target.amount = Decimal("-1.00")
+
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    event.listen(ExpenseSplit, "before_insert", reject_one_split)
+    try:
+        assert import_expenses_cli([str(path), "--dry-run"]) == 1
+        dry_output = capsys.readouterr().out
+        assert "Tổng số dòng đọc: 7" in dry_output
+        assert "Số dòng thành công: 3" in dry_output
+        with Session(engine) as session:
+            assert not session.scalars(select(Expense.id).where(Expense.group_id == uuid.UUID(group))).all()
+        assert redis_client.exists(*month_keys.values()) == 3
+
+        assert import_expenses_cli([str(path)]) == 1
+    finally:
+        event.remove(ExpenseSplit, "before_insert", reject_one_split)
+
+    output = capsys.readouterr().out
+    assert "Tổng số dòng đọc: 7" in output
+    assert "Số dòng thành công: 2" in output
+    assert "Số dòng thất bại: 5" in output
+    assert all(f"Dòng {line}:" in output for line in range(3, 8))
+    assert "Dòng 4: Vi phạm ràng buộc PostgreSQL" in output
+    with Session(engine) as session:
+        expenses = {item.title: item for item in session.scalars(
+            select(Expense).where(Expense.group_id == uuid.UUID(group))
+        )}
+        assert set(expenses) == {"First", "Last"}
+        for item, payer_amount in ((expenses["First"], "6.01"), (expenses["Last"], "3.00")):
+            assert item.created_by_user_id == item.paid_by_user_id == uuid.UUID(payer["id"])
+            assert sum(split.amount for split in item.splits) == item.total_amount
+            assert {split.user_id: split.amount for split in item.splits}[item.paid_by_user_id] == Decimal(payer_amount)
+    assert redis_client.exists(month_keys[10], month_keys[11]) == 0
+    assert redis_client.get(month_keys[12]) == "cached"
 
 
 # ============================================================================

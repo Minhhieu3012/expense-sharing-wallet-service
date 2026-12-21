@@ -30,6 +30,7 @@ from app.schemas.expense import (
 )
 from app.services.authorization import require_group_member
 from app.services.expense_splitter import (
+    CalculatedSplit,
     SplitInput,
     SplitType,
     calculate_expense_splits,
@@ -79,16 +80,12 @@ def invalidate_monthly_analytics_cache(
     return cache_key
 
 
-def create_expense(
+def _prepare_expense(
     db: Session,
     group_id: uuid.UUID,
     created_by_user_id: uuid.UUID,
     payload: ExpenseCreateRequest,
-    redis_client: Redis | None = None,
-) -> ExpenseResponse:
-    """Tạo khoản chi mới và toàn bộ bản ghi expense_splits trong một Database Transaction duy nhất,
-    sau đó xóa khóa cache thống kê tháng tương ứng trên Redis (BR-07, NFR-08).
-    """
+) -> tuple[Category, dict[uuid.UUID, str], list[CalculatedSplit]]:
     # 1. Xác minh nhóm tồn tại (404) và người gọi đang là thành viên của nhóm (403 - chống IDOR).
     require_group_member(db, group_id, created_by_user_id)
 
@@ -146,6 +143,30 @@ def create_expense(
         created_by_user_id=created_by_user_id,
         paid_by_user_id=payload.paid_by_user_id,
     )
+    return category, full_name_by_user_id, calculated_splits
+
+
+def validate_expense(
+    db: Session,
+    group_id: uuid.UUID,
+    created_by_user_id: uuid.UUID,
+    payload: ExpenseCreateRequest,
+) -> None:
+    """Kiểm tra quyền, tham chiếu và phần chia mà không ghi khoản chi."""
+    _prepare_expense(db, group_id, created_by_user_id, payload)
+
+
+def create_expense(
+    db: Session,
+    group_id: uuid.UUID,
+    created_by_user_id: uuid.UUID,
+    payload: ExpenseCreateRequest,
+    redis_client: Redis | None = None,
+) -> ExpenseResponse:
+    """Ghi khoản chi và phần chia trong cùng transaction, rồi xóa cache nếu được truyền vào."""
+    category, full_name_by_user_id, calculated_splits = _prepare_expense(
+        db, group_id, created_by_user_id, payload,
+    )
 
     # 5. Ghi đồng thời bản ghi expenses và toàn bộ expense_splits trong một Transaction duy nhất.
     try:
@@ -175,6 +196,28 @@ def create_expense(
             for calc in calculated_splits
         ]
         db.add_all(split_records)
+        response = ExpenseResponse(
+            id=expense.id,
+            group_id=expense.group_id,
+            title=expense.title,
+            total_amount=expense.total_amount,
+            split_type=SplitType(expense.split_type),
+            paid_by=ExpensePaidByResponse(
+                id=payload.paid_by_user_id,
+                full_name=full_name_by_user_id[payload.paid_by_user_id],
+            ),
+            category=ExpenseCategoryResponse(id=category.id, name=category.name),
+            splits=[
+                ExpenseSplitResponse(
+                    user_id=calc.user_id,
+                    full_name=full_name_by_user_id[calc.user_id],
+                    amount=calc.amount,
+                    percentage=calc.percentage,
+                )
+                for calc in calculated_splits
+            ],
+            expense_date=expense.expense_date,
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -184,34 +227,9 @@ def create_expense(
     invalidate_monthly_analytics_cache(
         redis_client,
         group_id=group_id,
-        expense_date=expense.expense_date,
+        expense_date=response.expense_date,
     )
-
-    return ExpenseResponse(
-        id=expense.id,
-        group_id=expense.group_id,
-        title=expense.title,
-        total_amount=expense.total_amount,
-        split_type=SplitType(expense.split_type),
-        paid_by=ExpensePaidByResponse(
-            id=payload.paid_by_user_id,
-            full_name=full_name_by_user_id[payload.paid_by_user_id],
-        ),
-        category=ExpenseCategoryResponse(
-            id=category.id,
-            name=category.name,
-        ),
-        splits=[
-            ExpenseSplitResponse(
-                user_id=calc.user_id,
-                full_name=full_name_by_user_id[calc.user_id],
-                amount=calc.amount,
-                percentage=calc.percentage,
-            )
-            for calc in calculated_splits
-        ],
-        expense_date=expense.expense_date,
-    )
+    return response
 
 
 def _normalize_filter_datetime(value: datetime) -> datetime:
@@ -323,4 +341,5 @@ __all__ = [
     "create_expense",
     "invalidate_monthly_analytics_cache",
     "list_group_expenses",
+    "validate_expense",
 ]

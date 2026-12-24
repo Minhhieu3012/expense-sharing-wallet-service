@@ -2,16 +2,36 @@
 
 API FastAPI giúp một nhóm ghi lại các khoản chi chung, cấn trừ công nợ từng cặp và thanh toán qua ví nội bộ.
 
-| Kết quả đo trên PostgreSQL 18 và Redis 7.4.7 | Giá trị |
+**Kiểm thử sau khi tối ưu seeder** · 322/322 test đạt trên PostgreSQL 16 và Redis 7, gồm một test mới kiểm tra rollback khi khóa ngoại không hợp lệ. Độ phủ riêng `app/services` đạt 100% (765/765 câu lệnh).
+
+### Thời gian seed bản v1.0.0
+
+Mỗi lần chạy dùng PostgreSQL `COPY` theo lô 5.000, ghi **200.000 khoản chi và 400.000 phần chia** (600.000 dòng ở hai bảng chính), kèm 20 thanh toán và 60 bút toán.
+
+| Môi trường | Đến commit | Gồm ANALYZE | NFR-07 dưới 30 giây |
+| --- | ---: | ---: | --- |
+| Docker Compose, PostgreSQL 16 (cài đặt sạch) | 57,40 giây | 57,76 giây | Chưa đạt |
+| PostgreSQL 18 cục bộ | 26,39 giây | 26,64 giây | Đạt |
+
+Đây là hai lần đo ở hai môi trường khác nhau. Chưa tách riêng ảnh hưởng của phiên bản PostgreSQL, tải máy và I/O. [Kết quả cài đặt sạch v1.0.0](https://github.com/Minhhieu3012/expense-sharing-wallet-service/releases/tag/v1.0.0)
+
+**Sau v1.0.0**, chế độ `--bulk-validate-fks` trên Docker PostgreSQL 16 đạt **10,21–13,03 giây** gồm cả `ANALYZE` (trung vị 12,07 giây, 3 database trống). [Chi tiết từng lần đo](docs/05-performance-benchmark.md). Chế độ này cần quyền thay đổi bảng và chỉ dành cho database benchmark riêng.
+
+| Kết quả v1.0.0 trên PostgreSQL 18 và Redis 7.4.7 | Giá trị |
 | --- | ---: |
-| Seed 200.000 khoản chi và 400.000 phần chia | 26,39 giây đến commit · 26,64 giây gồm ANALYZE |
 | HTTP p95 theo nhóm và ngày, tắt scan qua chỉ mục → planner mặc định | 381,20 → 22,72 ms |
 | HTTP p95 khi lọc thêm người trả, cùng phép đo | 391,96 → 31,84 ms |
 | SELECT cho mỗi request trả 1 / 20 / 100 khoản chi | 5 / 5 / 5 |
 | Unit, integration và functional | 321/321 pass |
 | Độ phủ dòng lệnh trong `app/services` | 100% (765/765) |
 
-Hai lượt đo HTTP dùng cùng dữ liệu và JWT. Mỗi bộ lọc có 10 lượt khởi động và 100 request đo với 20 khoản chi mỗi trang. [Điều kiện đo và kết quả EXPLAIN](docs/05-performance-benchmark.md)
+**5 SELECT cho một request danh sách khoản chi**
+
+1. Hai truy vấn lấy người dùng theo JWT và kiểm tra tư cách thành viên nhóm.
+2. Một truy vấn `COUNT` tính tổng số khoản chi để phân trang.
+3. Hai truy vấn [eager loading](docs/03-database-schema.md) lấy trang kèm người trả và danh mục bằng `joinedload`, rồi lấy toàn bộ phần chia kèm người dùng bằng `selectinload` kết hợp `joinedload`.
+
+Số SELECT giữ nguyên ở cả ba kích thước trang đã đo với hai bộ lọc. Hai lượt đo HTTP dùng cùng dữ liệu và JWT. Mỗi bộ lọc có 10 lượt khởi động và 100 request đo với 20 khoản chi mỗi trang. [Điều kiện đo và kết quả EXPLAIN](docs/05-performance-benchmark.md)
 
 ## 1. Tài liệu dự án
 
@@ -78,9 +98,11 @@ Chọn database dành riêng cho benchmark bằng `DATABASE_URL`, chạy migrati
 docker compose exec postgres createdb -U postgres expense_benchmark_db
 $env:DATABASE_URL = 'postgresql+psycopg2://postgres:postgres@localhost:5432/expense_benchmark_db'
 python -m alembic upgrade head
-python -m cli.seed --count 200000 --batch-size 5000 --seed-base
+python -m cli.seed --count 200000 --batch-size 5000 --seed-base --bulk-validate-fks
 python -m uvicorn app.main:app --port 8001
 ```
+
+**Bỏ `--bulk-validate-fks` khi chạy lại trên dữ liệu có sẵn.** Mặc định CLI dùng `COPY` và giữ nguyên khóa ngoại. Cờ này yêu cầu quyền `ALTER TABLE`, khóa độc quyền hai bảng trống `expenses` và `expense_splits`, tạm gỡ 6 khóa ngoại rồi tạo lại và kiểm tra toàn bộ trước khi commit. Nếu kiểm tra thất bại, PostgreSQL rollback cả dữ liệu lẫn thay đổi cấu trúc.
 
 `--count` nhận 200.000–500.000 khoản chi mỗi lần chạy. `--batch-size` mặc định 5.000. `--seed-base` tạo 20 nhóm, mỗi nhóm 5 người và 5 ví. Các lần chạy sau có thể bỏ cờ này để dùng lại dữ liệu nền. Mỗi khoản chi có hai phần chia, ngày chi trải đều qua 12 tháng UTC đã hoàn tất.
 
@@ -119,5 +141,3 @@ Các truy vấn lấy trang dùng khoảng ngày 180 ngày. Bảng ghi thời gi
 | --- | ---: | ---: | --- |
 | Nhóm và ngày | 76,004 ms | 0,210 ms | `idx_expenses_group_date` |
 | Nhóm, người trả và ngày | 66,252 ms | 0,289 ms | `idx_expenses_paid_by_date` |
-
-Trong cả hai bộ lọc, 5 câu SELECT lần lượt lấy người dùng từ JWT, kiểm tra thành viên, đếm khoản chi, lấy trang kèm người trả và danh mục, rồi lấy các phần chia theo lô. Số truy vấn giữ nguyên khi tăng kích thước trang từ 1 lên 100.

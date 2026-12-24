@@ -1,5 +1,23 @@
 # Benchmark API danh sách khoản chi
 
+## Seeder trên Docker Compose PostgreSQL 16 sau v1.0.0
+
+Mỗi lượt dùng một database riêng vừa chạy `alembic upgrade head`, với lệnh sau.
+
+```sh
+python -m cli.seed --count 200000 --batch-size 5000 --seed-base --bulk-validate-fks
+```
+
+| Lượt | Đến commit | Gồm ANALYZE |
+| --- | ---: | ---: |
+| 1 | 9,96 s | 10,21 s |
+| 2 | 12,75 s | 13,03 s |
+| 3 | 11,77 s | 12,07 s |
+
+CLI đo từ lúc bắt đầu seed, gồm tạo dữ liệu nền, 200.000 khoản chi, 400.000 phần chia, 20 thanh toán và 60 bút toán. Thời gian khởi động Docker và chạy migration nằm ngoài phép đo. Cả ba lượt đều có đúng hai phần chia trên mỗi khoản chi và tổng khớp đến từng xu. Sau commit, định nghĩa 6 khóa ngoại đã xác thực và 7 chỉ mục của hai bảng trùng với database đối chứng.
+
+Bản v1.0.0 đã dùng `COPY` và mất 57,40 s đến commit trên Docker PostgreSQL 16 (57,76 s gồm `ANALYZE`). Bản mới chuẩn bị trước một lô trong khi ghi lô hiện tại và dùng hai truy vấn tổng hợp để tính công nợ cho 20 nhóm. Cờ tùy chọn chỉ dành cho database benchmark trống, cho phép tạo lại và xác thực các khóa ngoại theo lô trong cùng transaction. Kết quả phụ thuộc tải máy và I/O.
+
 ## Lần đo E5-T2 qua HTTP
 
 Trên PostgreSQL 18 cục bộ, lô 5.000 dòng, CLI ghi 200.000 khoản chi, 400.000 phần chia, 20 thanh toán và 60 bút toán trong 26,39 giây. Tổng thời gian sau ANALYZE là 26,64 giây.

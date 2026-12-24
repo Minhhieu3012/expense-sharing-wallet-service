@@ -140,7 +140,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title=settings.APP_NAME,
-    version="0.1.0",
+    version="1.0.0",
     openapi_tags=[
         {"name": "Auth", "description": "Đăng ký, đăng nhập và làm mới JWT."},
         {"name": "Categories", "description": "Danh mục chi tiêu và HTTP ETag."},

@@ -48,7 +48,9 @@ Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Dán chuỗi vừa sinh vào `JWT_SECRET_KEY` trong `.env`. Các giá trị PostgreSQL mẫu dành cho máy phát triển. Nếu đổi tài khoản, mật khẩu hoặc cổng, cập nhật cả `DATABASE_URL` và `TEST_DATABASE_URL`. Khi đổi cổng Redis, cập nhật `REDIS_URL`.
+Dán chuỗi vừa sinh vào `JWT_SECRET_KEY` trong `.env`. Các giá trị PostgreSQL mẫu dành cho máy phát triển. Nếu cổng 5432 đang bận, đặt `POSTGRES_PORT=55432` và thay `:5432/` bằng `:55432/` trong `DATABASE_URL`, `TEST_DATABASE_URL` và hai lệnh kết nối database benchmark bên dưới. Khi đổi cổng Redis, cập nhật cả `REDIS_PORT` và `REDIS_URL`.
+
+Để chạy song song với một bản cài khác, chọn các cổng còn trống và đặt `COMPOSE_PROJECT_NAME` riêng trong `.env` trước khi tạo container. Compose sẽ tách container và volume theo tên project.
 
 ```powershell
 docker compose up -d

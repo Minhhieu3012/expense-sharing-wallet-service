@@ -1,6 +1,21 @@
 # Benchmark API danh sách khoản chi
 
-## Tái lập phép đo
+## Lần đo E5-T2 qua HTTP
+
+Trên PostgreSQL 18 cục bộ, lô 5.000 dòng, CLI ghi 200.000 khoản chi, 400.000 phần chia, 20 thanh toán và 60 bút toán trong 26,39 giây. Tổng thời gian sau ANALYZE là 26,64 giây.
+
+| Bộ lọc | p95 đối chứng | p95 mặc định | SQL lấy trang đối chứng → mặc định |
+| --- | ---: | ---: | ---: |
+| Nhóm và ngày | 381,20 ms | 22,72 ms | 76,004 → 0,210 ms |
+| Nhóm, người trả và ngày | 391,96 ms | 31,84 ms | 66,252 → 0,289 ms |
+
+Lượt này dùng Uvicorn cục bộ, cùng JWT và cửa sổ 180 ngày, 10 request khởi động và 100 request đo tuần tự mỗi cấu hình. Khi đo đối chứng, trình đo gắn sự kiện SQLAlchemy `begin` vào engine của API thử nghiệm để chạy `SET LOCAL` tắt `enable_indexscan`, `enable_indexonlyscan` và `enable_bitmapscan` trong từng transaction. Thao tác này ảnh hưởng cả truy vấn xác thực và quan hệ liên quan. Lượt mặc định tháo sự kiện đó. Một phần phép đo chạy cùng lúc với pytest trên database riêng.
+
+Ở cấu hình mặc định, sự kiện `before_cursor_execute` đếm 5 SELECT cho mỗi request lấy 1, 20 hoặc 100 dòng ở cả hai bộ lọc. Trình đo xác nhận số phần tử trả về khớp từng giới hạn. Các bảng được truy vấn chính lần lượt là `users`, `group_members`, `expenses` (đếm), `expenses` (lấy trang) và `expense_splits`.
+
+## Lần đo E4-T2 bằng CLI
+
+### Tái lập phép đo
 
 Chạy trên một PostgreSQL 18 cục bộ với database `expense_benchmark_db` ban đầu trống. Cấu hình `DATABASE_URL` của cả CLI và API trỏ tới database này.
 
@@ -14,7 +29,7 @@ python -m cli.benchmark_expenses --base-url http://127.0.0.1:8000 --days 180 --w
 
 Seeder dùng PostgreSQL `COPY`, chia lô tối đa 5.000 dòng và chạy `ANALYZE` sau khi commit. Cả hai bộ lọc dùng cùng khoảng 180 ngày. Mỗi bộ lọc có 10 request khởi động và 100 request HTTP được đo, với 20 khoản chi mỗi trang.
 
-## Kết quả
+### Kết quả
 
 Seeder đã commit **200.000 khoản chi**, **400.000 phần chia**, 20 thanh toán và 60 dòng sổ cái trong **39,61 giây**. Tổng thời gian đến khi `ANALYZE` hoàn tất là **40,00 giây**. Bộ nhớ vật lý đỉnh của tiến trình Python là **130,0 MiB**. Lần đo này vượt mục tiêu seed dưới 30 giây.
 

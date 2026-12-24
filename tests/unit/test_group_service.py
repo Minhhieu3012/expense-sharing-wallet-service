@@ -267,7 +267,8 @@ def test_add_group_member_raises_409_when_user_already_in_group() -> None:
     db.commit.assert_not_called()
 
 
-def test_add_group_member_rolls_back_and_raises_409_on_concurrent_pk_violation() -> None:
+@pytest.mark.parametrize("pgcode", [None, "23505"])
+def test_add_group_member_rolls_back_and_raises_409_on_concurrent_pk_violation(pgcode) -> None:
     # Giả lập 2 request cùng thêm 1 thành viên tại cùng mili-giây -> chạm pk_group_members
     group_id = uuid.uuid4()
     admin_id = uuid.uuid4()
@@ -288,6 +289,9 @@ def test_add_group_member_rolls_back_and_raises_409_on_concurrent_pk_violation()
     orig_err = Exception(
         'duplicate key value violates unique constraint "pk_group_members"'
     )
+    if pgcode:
+        orig_err = Exception("duplicate group_members entry")
+        orig_err.pgcode = pgcode
     db.commit.side_effect = IntegrityError("INSERT INTO group_members ...", {}, orig_err)
 
     with pytest.raises(ConflictException) as exc_info:

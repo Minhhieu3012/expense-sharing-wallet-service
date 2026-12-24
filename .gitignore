@@ -9,6 +9,13 @@ ENV/
 # Testing & Coverage
 .pytest_cache/
 .coverage
+.coverage.*
+coverage.xml
+.pytest_tmp/
+*.log
+*.tmp
+*.pem
+*.key
 htmlcov/
 
 # Environment & Secrets

@@ -140,7 +140,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title=settings.APP_NAME,
-    version="0.1.0",
+    version="1.0.0",
+    openapi_tags=[
+        {"name": "Auth", "description": "Đăng ký, đăng nhập và làm mới JWT."},
+        {"name": "Categories", "description": "Danh mục chi tiêu và HTTP ETag."},
+        {"name": "Groups", "description": "Quản lý thành viên, xem công nợ và thanh toán trong nhóm."},
+        {"name": "Expenses", "description": "Tạo khoản chi, chia tiền và lọc lịch sử chi tiêu."},
+        {"name": "Wallets", "description": "Xem số dư, nạp tiền giả lập và tra cứu sổ cái."},
+        {"name": "Analytics", "description": "Thống kê theo tháng và danh mục với Redis cache."},
+        {"name": "Health", "description": "Kiểm tra kết nối PostgreSQL và Redis."},
+    ],
     lifespan=lifespan,
 )
 register_exception_handlers(app)

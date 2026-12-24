@@ -6,11 +6,10 @@ from collections.abc import Generator
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -397,13 +396,28 @@ def test_add_duplicate_member_and_concurrent_pk_violation_return_409(
         expected_code="MEMBER_ALREADY_IN_GROUP",
     )
 
-    # Race condition: vượt qua pre-check để chạm trực tiếp PK tổ hợp pk_group_members thật trên PostgreSQL
-    with patch("app.services.group_service.get_group_membership", return_value=None):
+    # A second transaction commits the membership after the API's pre-check.
+    invited = _register_and_login(client, prefix="dup.race", full_name="Race Member")
+    membership = (uuid.UUID(group_id), uuid.UUID(invited["id"]))
+
+    def insert_competing_membership(mapper, connection, target):
+        if (target.group_id, target.user_id) == membership:
+            with _engine.begin() as competitor:
+                competitor.execute(GroupMember.__table__.insert().values(
+                    group_id=target.group_id, user_id=target.user_id, role="MEMBER",
+                ))
+
+    event.listen(GroupMember, "before_insert", insert_competing_membership)
+    try:
         race_add = client.post(
             f"/api/v1/groups/{group_id}/members",
-            json={"email": member["email"]},
+            json={"email": invited["email"]},
             headers=admin["headers"],
         )
+    finally:
+        event.remove(GroupMember, "before_insert", insert_competing_membership)
+    with Session(_engine) as db:
+        assert db.get(GroupMember, membership) is not None
     _assert_error_envelope(
         race_add,
         expected_status=409,

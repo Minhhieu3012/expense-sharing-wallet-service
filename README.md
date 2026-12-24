@@ -1,6 +1,17 @@
 # Expense Sharing & Wallet Service
 
-API FastAPI giúp một nhóm ghi lại các khoản chi chung, tính xem ai còn nợ ai và thanh toán qua ví nội bộ. Ví dụ, nếu Bình nợ An 115.000 đồng tiền ăn và An nợ Bình 15.000 đồng tiền xe, nhóm chỉ còn một khoản phải trả 100.000 đồng từ Bình cho An. Mỗi lần tất toán có hai bút toán để đối chiếu số dư của cả hai ví.
+API FastAPI giúp một nhóm ghi lại các khoản chi chung, cấn trừ công nợ từng cặp và thanh toán qua ví nội bộ.
+
+| Kết quả đo trên PostgreSQL 18 và Redis 7.4.7 | Giá trị |
+| --- | ---: |
+| Seed 200.000 khoản chi và 400.000 phần chia | 26,39 giây đến commit · 26,64 giây gồm ANALYZE |
+| HTTP p95 theo nhóm và ngày, tắt scan qua chỉ mục → planner mặc định | 381,20 → 22,72 ms |
+| HTTP p95 khi lọc thêm người trả, cùng phép đo | 391,96 → 31,84 ms |
+| SELECT cho mỗi request trả 1 / 20 / 100 khoản chi | 5 / 5 / 5 |
+| Unit, integration và functional | 321/321 pass |
+| Độ phủ dòng lệnh trong `app/services` | 100% (765/765) |
+
+Hai lượt đo HTTP dùng cùng dữ liệu và JWT. Mỗi bộ lọc có 10 lượt khởi động và 100 request đo với 20 khoản chi mỗi trang. [Điều kiện đo và kết quả EXPLAIN](docs/05-performance-benchmark.md)
 
 ## 1. Tài liệu dự án
 
@@ -98,18 +109,13 @@ Dùng `TEST_DATABASE_URL` dành riêng cho kiểm thử. Giữ PostgreSQL và Re
 python -m pytest tests/unit tests/integration tests/functional --cov=app/services --cov-report=term-missing --cov-fail-under=80
 ```
 
-## 5. Kết quả đo
+## 5. Đối chiếu kế hoạch truy vấn
 
-[Benchmark PostgreSQL 18](docs/05-performance-benchmark.md) dùng 200.000 khoản chi, cửa sổ 180 ngày, 20 dòng mỗi trang. Mỗi bộ lọc có 10 lượt khởi động và 100 request HTTP. Bảng ghi thời gian thực thi SQL lấy trang từ `EXPLAIN (ANALYZE, BUFFERS)` và p95 của toàn bộ request khi dùng planner mặc định.
+Các truy vấn lấy trang dùng khoảng ngày 180 ngày. Bảng ghi thời gian thực thi SQL lấy trang từ `EXPLAIN (ANALYZE, BUFFERS)` trong cùng lần đo với bảng đầu trang.
 
-| Bộ lọc | Seq Scan đối chứng | Index Scan | Chỉ mục | HTTP p95 |
-| --- | ---: | ---: | --- | ---: |
-| Nhóm và ngày | 67,169 ms | 0,307 ms | `idx_expenses_group_date` | 36,92 ms |
-| Nhóm, người trả và ngày | 72,450 ms | 0,227 ms | `idx_expenses_paid_by_date` | 25,19 ms |
+| Bộ lọc | Seq Scan đối chứng | Index Scan | Chỉ mục |
+| --- | ---: | ---: | --- |
+| Nhóm và ngày | 76,004 ms | 0,210 ms | `idx_expenses_group_date` |
+| Nhóm, người trả và ngày | 66,252 ms | 0,289 ms | `idx_expenses_paid_by_date` |
 
-Cả hai p95 đều dưới 100 ms. Lần seed đã ghi nhận mất 39,61 giây tới commit và 40,00 giây tính cả ANALYZE, vượt mục tiêu 30 giây.
-
-| Kiểm thử trên PostgreSQL 18 và Redis 7.4.7 | Kết quả |
-| --- | ---: |
-| Unit, integration và functional | 321/321 pass |
-| Độ phủ dòng lệnh trong `app/services` | 100% (765/765) |
+Trong cả hai bộ lọc, 5 câu SELECT lần lượt lấy người dùng từ JWT, kiểm tra thành viên, đếm khoản chi, lấy trang kèm người trả và danh mục, rồi lấy các phần chia theo lô. Số truy vấn giữ nguyên khi tăng kích thước trang từ 1 lên 100.

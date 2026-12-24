@@ -1,6 +1,23 @@
-"""API contract 1.1–6.1, using only HTTP responses for business assertions."""
+"""Drive contract 1.1–6.1 over HTTP and verify committed state independently."""
 
+import json
 from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.redis import redis_client
+from app.models import GroupMember, LedgerTransaction, Settlement, Wallet
+
+
+def assert_error(response, code, details):
+    body = response.json()
+    assert set(body) == {"error"}
+    error = body["error"]
+    assert set(error) == {"code", "message", "details"}
+    assert error["code"] == code and error["message"].strip()
+    assert error["details"] == details
 
 
 def request(api, method, path, headers=None, *, expected=200, **kwargs):
@@ -24,11 +41,12 @@ def sign_up(api, email, name):
     return account["user"]["id"], {"Authorization": f"Bearer {refreshed['access_token']}"}
 
 
-def test_group_expenses_to_settlement(api, account_domain):
+def test_group_expenses_to_settlement(api, account_domain, test_engine):
     admin_id, admin = sign_up(api, f"an@{account_domain}", "An Nguyen")
     email = f"binh@{account_domain}"
     member_id, member = sign_up(api, email, "Binh Tran")
 
+    assert_error(request(api, "GET", "categories", expected=401), "UNAUTHORIZED", None)
     categories = request(api, "GET", "categories", admin)
     codes = {item["code"]: item["id"] for item in categories.json()["items"]}
     etag = categories.headers["etag"]
@@ -91,10 +109,15 @@ def test_group_expenses_to_settlement(api, account_domain):
         }
         return report
 
+    key = f"analytics:group:{group['id']}:monthly:2026:12"
     first = monthly(admin, "MISS", 3, "180.01")
+    assert 0 < redis_client.ttl(key) <= 900
+    assert json.loads(redis_client.get(key)) == first
     assert monthly(member, "HIT", 3, "180.01") == first
     expense(4, "Coffee", "FOOD", admin_id, "10.00", "EQUAL", None, ("5.00", "5.00"))
-    monthly(member, "MISS", 4, "190.01")
+    assert not redis_client.exists(key)
+    updated = monthly(member, "MISS", 4, "190.01")
+    assert json.loads(redis_client.get(key)) == updated
 
     def wallet(headers):
         return request(api, "GET", "wallets/me", headers).json()
@@ -120,7 +143,15 @@ def test_group_expenses_to_settlement(api, account_domain):
     assert debt["amount"] == "100.00"
     removal = f"{members}/{member_id}"
     blocked = request(api, "DELETE", removal, admin, expected=400)
-    assert blocked.json()["error"]["code"] == "MEMBER_HAS_UNSETTLED_DEBT"
+    assert_error(blocked, "MEMBER_HAS_UNSETTLED_DEBT", {
+        "group_id": group["id"], "user_id": member_id,
+        "unsettled_balances": [{"counterparty_user_id": admin_id, "net_amount": "-100.00"}],
+    })
+    membership = (UUID(group["id"]), UUID(member_id))
+    with Session(test_engine) as db:
+        assert db.get(GroupMember, membership) is not None
+        assert db.get(Wallet, UUID(deposit["wallet_id"])).balance == Decimal("120.00")
+        assert db.scalar(select(Settlement.id).where(Settlement.group_id == membership[0])) is None
     settlement = request(api, "POST", f"{group_path}/settle", member, json={
         "payee_id": admin_id, "amount": debt["amount"],
     }).json()
@@ -145,6 +176,27 @@ def test_group_expenses_to_settlement(api, account_domain):
         assert (entry["balance_before"], entry["balance_after"]) == (before, account["balance"])
 
     request(api, "DELETE", removal, admin, expected=204)
-    request(api, "GET", balances, member, expected=403)
+    denied = request(api, "GET", balances, member, expected=403)
+    assert_error(denied, "GROUP_ACCESS_DENIED", {"group_id": group["id"]})
     assert ledger(member) == [outgoing, original]
     assert ledger(admin) == [incoming]
+    with Session(test_engine) as db:
+        assert db.get(GroupMember, membership) is None
+        payment, = db.scalars(select(Settlement).where(Settlement.group_id == membership[0]))
+        assert payment.id == UUID(settlement["settlement_id"])
+        assert payment.payer_user_id == UUID(member_id) and payment.payee_user_id == UUID(admin_id)
+        assert payment.amount == Decimal("100.00")
+        for account, entries in ((sender, [original, outgoing]), (receiver, [incoming])):
+            stored = db.get(Wallet, UUID(account["wallet_id"]))
+            assert stored.user_id == UUID(account["user_id"])
+            assert stored.balance == Decimal(account["balance"])
+            rows = db.scalars(select(LedgerTransaction).where(LedgerTransaction.wallet_id == stored.id))
+            assert {
+                (str(row.id), row.transaction_type, row.amount, row.balance_before, row.balance_after, row.reference_id)
+                for row in rows
+            } == {
+                (entry["id"], entry["transaction_type"], Decimal(entry["amount"]),
+                 Decimal(entry["balance_before"]), Decimal(entry["balance_after"]),
+                 UUID(entry["reference_id"]) if entry["reference_id"] else None)
+                for entry in entries
+            }

@@ -1,46 +1,115 @@
-# expense-sharing-wallet-serv
+# Expense Sharing & Wallet Service
 
-RESTful API for group expense management and internal wallet transactions built with Python, FastAPI, PostgreSQL and Redis
+API FastAPI giúp một nhóm ghi lại các khoản chi chung, tính xem ai còn nợ ai và thanh toán qua ví nội bộ. Ví dụ, nếu Bình nợ An 115.000 đồng tiền ăn và An nợ Bình 15.000 đồng tiền xe, nhóm chỉ còn một khoản phải trả 100.000 đồng từ Bình cho An. Mỗi lần tất toán có hai bút toán để đối chiếu số dư của cả hai ví.
 
-## Sinh dữ liệu benchmark
+## 1. Tài liệu dự án
 
-Trỏ `DATABASE_URL` tới cơ sở dữ liệu benchmark và chạy migration trước khi seed.
+- [Yêu cầu chức năng và quy tắc nghiệp vụ](docs/01-functional-specs.md)
+- [Yêu cầu phi chức năng](docs/02-non-functional-requirements.md)
+- [Lược đồ PostgreSQL, ràng buộc và chỉ mục](docs/03-database-schema.md)
+- [Hợp đồng API, mã lỗi và ví dụ JSON](docs/04-api-contract.md)
+- [Kết quả benchmark và cách tái lập](docs/05-performance-benchmark.md)
 
-```sh
+## 2. Ma trận kỹ thuật Backend
+
+| Bài toán | Kỹ thuật | Cách kiểm chứng |
+| --- | --- | --- |
+| Xác thực và phân quyền | Argon2id, JWT access/refresh, kiểm tra thành viên và admin | Người ngoài nhóm nhận 403 kể cả khi báo cáo đã được cache |
+| Danh mục ít thay đổi | ETag, If-None-Match và Cache-Control | Gửi lại ETag hợp lệ nhận HTTP 304 với body rỗng |
+| Chia khoản chi | Decimal, NUMERIC(15,2), EQUAL, EXACT và PERCENTAGE | Tổng phần chia khớp hóa đơn, người tạo nhận phần dư khi chia đều |
+| Lọc và phân trang | SQLAlchemy 2, eager loading, chỉ mục B-tree theo nhóm hoặc người trả và ngày | So sánh kế hoạch truy vấn đếm và lấy trang |
+| Công nợ từng cặp | SUM và GROUP BY theo nhóm, cấn trừ hai chiều và trừ các lần thanh toán | Chặn xóa thành viên còn nợ hoặc còn khoản phải thu |
+| Ví và thanh toán | Transaction ACID, SELECT FOR UPDATE theo thứ tự ID, sổ cái chỉ ghi thêm | Hai bút toán cùng tham chiếu thanh toán, rollback khi ghi sổ lỗi |
+| Báo cáo tháng | Redis cache-aside, TTL 900 giây, xóa khóa nhóm/tháng sau commit | Header X-Cache-Status chuyển từ MISS sang HIT và về MISS khi thêm chi phí |
+| Nạp dữ liệu | PostgreSQL COPY theo lô, CSV UTF-8 có hỗ trợ BOM | Seeder chạy ANALYZE sau commit, importer báo lỗi và rollback riêng từng dòng |
+
+## 3. Khởi chạy cục bộ
+
+Các lệnh dưới đây dùng PowerShell, Git, Python 3.13 và Docker Desktop có Docker Compose v2. Khởi động Docker Desktop trước khi chạy.
+
+```powershell
+git clone https://github.com/Minhhieu3012/expense-sharing-wallet-service.git
+Set-Location expense-sharing-wallet-service
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Dán chuỗi vừa sinh vào `JWT_SECRET_KEY` trong `.env`. Các giá trị PostgreSQL mẫu dành cho máy phát triển. Nếu đổi tài khoản, mật khẩu hoặc cổng, cập nhật cả `DATABASE_URL` và `TEST_DATABASE_URL`. Khi đổi cổng Redis, cập nhật `REDIS_URL`.
+
+```powershell
+docker compose up -d
+docker compose ps
+```
+
+Chờ PostgreSQL và Redis chuyển sang `healthy`. Khi khởi tạo volume PostgreSQL lần đầu, Compose tạo `expense_db` và script [init-dbs.sql](docker/postgres/init-dbs.sql) tạo `expense_test_db`. Với volume cũ thiếu DB kiểm thử, chạy `docker compose exec postgres createdb -U postgres expense_test_db` nếu dùng tài khoản mặc định.
+
+```powershell
 python -m alembic upgrade head
-python -m cli.seed --count 200000 --seed-base
-python -m cli.seed --count 300000 --batch-size 10000
+python -m uvicorn app.main:app --reload
 ```
 
-`--count` nhận từ 200.000 đến 500.000 khoản chi cho mỗi lần chạy. `--batch-size` mặc định là 5.000. `--seed-base` khởi tạo 20 nhóm benchmark, mỗi nhóm có 5 người dùng và ví tương ứng. Các lần chạy sau có thể dùng lại dữ liệu nền đã tạo.
+Kiểm tra [health](http://127.0.0.1:8000/health) và mở [Swagger UI](http://127.0.0.1:8000/docs). Đăng ký ở `POST /api/v1/auth/register`, đăng nhập ở `POST /api/v1/auth/login`, rồi dán giá trị `access_token` vào **Authorize**. Xem [OpenAPI JSON](http://127.0.0.1:8000/openapi.json) để tra schema.
 
-Các khoản chi được phân bổ đều qua 12 tháng UTC đã hoàn tất. Mỗi khoản chi có hai phần chia. Seeder cũng tạo tối đa một thanh toán mẫu cho mỗi nhóm có công nợ, cùng các dòng sổ cái tương ứng. Khi ví người trả thiếu tiền, seeder ghi một dòng nạp tiền trước giao dịch thanh toán.
+## 4. CLI và kiểm thử
 
-CLI in tiến độ sau mỗi lô, thời gian đến lúc commit và tổng thời gian sau khi chạy `ANALYZE`.
+Mở terminal thứ hai trong thư mục dự án và kích hoạt lại môi trường bằng `.\.venv\Scripts\Activate.ps1`.
 
-### Đo API danh sách khoản chi
+### Sinh dữ liệu benchmark
 
-Khởi động API và chạy lệnh đo với cùng `DATABASE_URL` benchmark.
+Chọn database dành riêng cho benchmark bằng `DATABASE_URL`, chạy migration và khởi động API với cùng URL trước khi đo. Các lệnh sau tạo database lần đầu với cấu hình Compose mặc định.
 
-```sh
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-# Chạy ở terminal khác
-python -m cli.benchmark_expenses --base-url http://127.0.0.1:8000 --requests 100 --warmup 10
+```powershell
+docker compose exec postgres createdb -U postgres expense_benchmark_db
+$env:DATABASE_URL = 'postgresql+psycopg2://postgres:postgres@localhost:5432/expense_benchmark_db'
+python -m alembic upgrade head
+python -m cli.seed --count 200000 --batch-size 5000 --seed-base
+python -m uvicorn app.main:app --port 8001
 ```
 
-Lệnh chạy `EXPLAIN (ANALYZE, BUFFERS)` cho SQL đếm và lấy trang do service tạo. Hai bộ lọc dùng cùng cửa sổ thời gian (mặc định 180 ngày, đổi bằng `--days`), với và không có điều kiện người trả tiền. Lệnh đo p95 bằng HTTP thật với Bearer token của thành viên benchmark, và trả mã lỗi nếu truy vấn trang thiếu chỉ mục dự kiến, có `Seq Scan` trên bảng `expenses` hoặc p95 từ 100 ms trở lên.
+`--count` nhận 200.000–500.000 khoản chi mỗi lần chạy. `--batch-size` mặc định 5.000. `--seed-base` tạo 20 nhóm, mỗi nhóm 5 người và 5 ví. Các lần chạy sau có thể bỏ cờ này để dùng lại dữ liệu nền. Mỗi khoản chi có hai phần chia, ngày chi trải đều qua 12 tháng UTC đã hoàn tất.
 
-## Epic 5
+Trong terminal khác đã kích hoạt môi trường, đo SQL và HTTP trên cùng database.
 
-[Benchmark hiệu năng trên 200.000 khoản chi](docs/05-performance-benchmark.md) ghi lại thời gian seed, kế hoạch truy vấn trước và sau khi dùng chỉ mục, cùng độ trễ API p95.
+```powershell
+$env:DATABASE_URL = 'postgresql+psycopg2://postgres:postgres@localhost:5432/expense_benchmark_db'
+python -m cli.benchmark_expenses --base-url http://127.0.0.1:8001 --days 180 --warmup 10 --requests 100 --compare-sequential
+Remove-Item Env:DATABASE_URL
+```
 
-### Nhập khoản chi từ CSV
+### Nhập CSV
 
-Cấu hình `DATABASE_URL` và `REDIS_URL`, sau đó thay UUID nhóm và email minh họa trong [sample_expenses.csv](sample_expenses.csv) bằng dữ liệu đã có trong hệ thống.
+Dùng terminal trỏ tới database ứng dụng. Thay UUID nhóm và email trong [file mẫu](sample_expenses.csv) bằng các thành viên đã đăng ký. Cột `splits_detail` phân tách thành viên bằng dấu chấm phẩy. EQUAL dùng email, EXACT dùng `email:số_tiền`, PERCENTAGE dùng `email:phần_trăm`.
 
-```sh
+```powershell
 python -m cli.import_expenses sample_expenses.csv --dry-run
 python -m cli.import_expenses sample_expenses.csv
 ```
 
-`--dry-run` đối chiếu thành viên, danh mục và quy tắc chia tiền mà không ghi DB hay xóa cache. CLI dùng người trả tiền làm người tạo khoản chi. Khi nhập thật, mỗi dòng hợp lệ được commit riêng và cache báo cáo của các cặp nhóm/tháng đã thay đổi được xóa cuối lần chạy. CLI trả mã thoát `1` nếu có lỗi. Khi chạy lại, chỉ đưa vào file các dòng chưa được lưu để tránh tạo khoản chi trùng.
+Dry-run kiểm tra quyền, danh mục và phần chia mà không ghi DB hay xóa cache. Khi nhập thật, người trả là người tạo khoản chi. CLI commit từng dòng, báo số dòng và nguyên nhân lỗi, rồi xóa các khóa cache bị ảnh hưởng một lần. Nếu mã thoát là 1, đọc báo cáo và chỉ nhập lại các dòng chưa lưu để tránh trùng.
+
+### Chạy pytest
+
+Dùng `TEST_DATABASE_URL` dành riêng cho kiểm thử. Giữ PostgreSQL và Redis đang chạy. Integration test chạy migration trên DB kiểm thử. [Functional test](tests/functional/test_expense_journey.py) tự mở Uvicorn trên một cổng cục bộ để gửi HTTP từ đăng ký đến tất toán và xóa thành viên.
+
+```powershell
+python -m pytest tests/unit tests/integration tests/functional --cov=app/services --cov-report=term-missing --cov-fail-under=80
+```
+
+## 5. Kết quả đo
+
+[Benchmark PostgreSQL 18](docs/05-performance-benchmark.md) dùng 200.000 khoản chi, cửa sổ 180 ngày, 20 dòng mỗi trang. Mỗi bộ lọc có 10 lượt khởi động và 100 request HTTP. Bảng ghi thời gian thực thi SQL lấy trang từ `EXPLAIN (ANALYZE, BUFFERS)` và p95 của toàn bộ request khi dùng planner mặc định.
+
+| Bộ lọc | Seq Scan đối chứng | Index Scan | Chỉ mục | HTTP p95 |
+| --- | ---: | ---: | --- | ---: |
+| Nhóm và ngày | 67,169 ms | 0,307 ms | `idx_expenses_group_date` | 36,92 ms |
+| Nhóm, người trả và ngày | 72,450 ms | 0,227 ms | `idx_expenses_paid_by_date` | 25,19 ms |
+
+Cả hai p95 đều dưới 100 ms. Lần seed đã ghi nhận mất 39,61 giây tới commit và 40,00 giây tính cả ANALYZE, vượt mục tiêu 30 giây.
+
+| Kiểm thử trên PostgreSQL 18 và Redis 7.4.7 | Kết quả |
+| --- | ---: |
+| Unit, integration và functional | 321/321 pass |
+| Độ phủ dòng lệnh trong `app/services` | 100% (765/765) |

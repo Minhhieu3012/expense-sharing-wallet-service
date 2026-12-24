@@ -78,6 +78,7 @@ def test_is_etag_match_supports_exact_weak_list_and_wildcard() -> None:
     assert is_etag_match(etag, etag) is True
     assert is_etag_match(f"W/{etag}", etag) is True
     assert is_etag_match(f'"old-etag", {etag}', etag) is True
+    assert is_etag_match(f'"old-etag", , {etag}', etag) is True
     assert is_etag_match("*", etag) is True
 
     assert is_etag_match(None, etag) is False

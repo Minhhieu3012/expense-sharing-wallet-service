@@ -111,10 +111,14 @@ def test_register_user_raises_409_when_email_already_exists() -> None:
     db.commit.assert_not_called()
 
 
-def test_register_user_rolls_back_and_raises_409_on_concurrent_unique_email_violation() -> None:
+@pytest.mark.parametrize("pgcode", [None, "23505"])
+def test_register_user_rolls_back_and_raises_409_on_concurrent_unique_email_violation(pgcode) -> None:
     # Arrange: giả lập race condition khi 2 request cùng vượt qua SELECT rồi đụng uq_users_email
     db = _build_mock_db(existing_user_id=None)
     orig_err = Exception('duplicate key value violates unique constraint "uq_users_email"')
+    if pgcode:
+        orig_err = Exception("duplicate email")
+        orig_err.pgcode = pgcode
     db.flush.side_effect = IntegrityError("INSERT INTO users ...", {}, orig_err)
 
     payload = RegisterRequest(

@@ -8,12 +8,14 @@ from random import Random
 from uuid import uuid4, uuid5
 
 import pytest
-from sqlalchemy import create_engine, delete, func, select
+from psycopg2.errors import ForeignKeyViolation
+from sqlalchemy import create_engine, delete, func, select, text
+from sqlalchemy.schema import CreateSchema
 
 from app.core import database
 from app.core.config import settings
 from app.models import (
-    Category, Expense, ExpenseSplit, Group, GroupMember, LedgerTransaction, Settlement, User, Wallet,
+    Base, Category, Expense, ExpenseSplit, Group, GroupMember, LedgerTransaction, Settlement, User, Wallet,
 )
 from cli import seed
 
@@ -30,6 +32,44 @@ def seeder_test_engine():
         yield engine
     finally:
         engine.dispose()
+
+
+def test_bulk_validation_restores_foreign_keys_and_rejects_nonempty_tables(seeder_test_engine):
+    # A private schema inside a rolled-back transaction keeps existing test data untouched.
+    with seeder_test_engine.connect() as db:
+        schema = f"seed_{uuid4().hex}"
+        db.execute(CreateSchema(schema))
+        db.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')
+        Base.metadata.create_all(db, checkfirst=False)
+        db.execute(Category.__table__.insert().values(code="FOOD", name="Food"))
+        constraints = text("""
+            SELECT conname, pg_get_constraintdef(oid), convalidated
+            FROM pg_constraint WHERE contype = 'f'
+            AND conrelid IN ('expenses'::regclass, 'expense_splits'::regclass)
+            ORDER BY conname
+        """)
+        initial = db.execute(constraints).all()
+        assert len(initial) == 6
+
+        with pytest.raises(ForeignKeyViolation, match="fk_expense_splits_expense"):
+            with db.begin_nested(), seed._bulk_foreign_keys(db):
+                seed.seed_expenses(db, 13, 5, seed_base=True)
+                split_id = db.scalar(select(ExpenseSplit.id).limit(1))
+                db.execute(ExpenseSplit.__table__.update().where(
+                    ExpenseSplit.id == split_id,
+                ).values(expense_id=uuid4()))
+
+        assert db.execute(constraints).all() == initial
+        assert db.scalar(select(func.count()).select_from(Expense)) == 0
+        assert db.scalar(select(func.count()).select_from(ExpenseSplit)) == 0
+        with seed._bulk_foreign_keys(db):
+            seed.seed_expenses(db, 13, 5, seed_base=True)
+        assert db.execute(constraints).all() == initial
+        with pytest.raises(ValueError, match="requires empty"):
+            with seed._bulk_foreign_keys(db):
+                pytest.fail("Bulk mode accepted an existing dataset")
+        assert db.scalar(select(func.count()).select_from(Expense)) == 13
+        assert db.scalar(select(func.count()).select_from(ExpenseSplit)) == 26
 
 
 def test_seeder_builds_a_consistent_benchmark_dataset_on_postgresql(monkeypatch, seeder_test_engine):

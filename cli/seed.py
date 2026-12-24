@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from csv import writer
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import StringIO
@@ -13,14 +14,15 @@ from random import Random
 from time import perf_counter
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from psycopg2 import Error as PsycopgError
-from sqlalchemy import select, text, update
+from psycopg2 import Error as PsycopgError, sql
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
-from app.models import Category, Group, GroupMember, LedgerTransaction, Settlement, User, Wallet
+from app.models import (
+    Category, Expense, ExpenseSplit, Group, GroupMember, LedgerTransaction, Settlement, User, Wallet,
+)
 
 MIN_EXPENSES = 200_000
 MAX_EXPENSES = 500_000
@@ -51,6 +53,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Seed benchmark data into the PostgreSQL database configured by DATABASE_URL."
     )
     parser.add_argument("--count", type=int, required=True, help="Number of expenses (200000-500000).")
+    parser.add_argument(
+        "--bulk-validate-fks", action="store_true",
+        help="Empty benchmark tables only: lock both tables and rebuild their foreign keys before commit.",
+    )
     parser.add_argument(
         "--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="Expenses per batch (default: 5000)."
     )
@@ -113,10 +119,37 @@ def _expense_month_windows(now: datetime) -> list[tuple[datetime, int]]:
     return list(reversed(windows))
 
 
+def _benchmark_debts(connection: Connection, group_ids: list[UUID]):
+    """Aggregate all benchmark groups in two queries, including earlier seed runs."""
+    from app.services.group_balances_service import calculate_pairwise_net_debts
+
+    expenses = defaultdict(list)
+    payments = defaultdict(list)
+    expense_pair = (Expense.group_id, ExpenseSplit.user_id, Expense.paid_by_user_id)
+    payment_pair = (Settlement.group_id, Settlement.payer_user_id, Settlement.payee_user_id)
+    for group_id, debtor, creditor, amount in connection.execute(
+        select(*expense_pair, func.sum(ExpenseSplit.amount))
+        .select_from(Expense)
+        .join(ExpenseSplit, ExpenseSplit.expense_id == Expense.id)
+        .where(Expense.group_id.in_(group_ids), ExpenseSplit.user_id != Expense.paid_by_user_id)
+        .group_by(*expense_pair)
+    ):
+        expenses[group_id].append((debtor, creditor, amount))
+    for group_id, payer, payee, amount in connection.execute(
+        select(*payment_pair, func.sum(Settlement.amount))
+        .where(Settlement.group_id.in_(group_ids))
+        .group_by(*payment_pair)
+    ):
+        payments[group_id].append((payer, payee, amount))
+    return {
+        group_id: calculate_pairwise_net_debts(expenses[group_id], payments[group_id])
+        for group_id in group_ids
+    }
+
+
 def _seed_settlements(
     connection: Connection, groups: list[tuple[UUID, list[UUID]]], rng: Random
 ) -> tuple[int, int]:
-    from app.services.group_balances_service import get_group_balances
     from app.services.wallet_service import MAX_WALLET_BALANCE
 
     user_ids = sorted({user_id for _, members in groups for user_id in members})
@@ -155,37 +188,34 @@ def _seed_settlements(
         balances[user_id] = after
         changed_users.add(user_id)
 
-    with Session(bind=connection, join_transaction_mode="rollback_only") as db:
-        for group_id, members in groups:
-            report = get_group_balances(db, group_id, members[0])
-            eligible = [
-                debt for debt in report.debts
-                if debt.from_user.id in members and debt.to_user.id in members
-                and balances[debt.to_user.id] < MAX_WALLET_BALANCE
-            ]
-            if not eligible:
-                continue
-            debt = rng.choice(eligible)
-            payer, payee = debt.from_user.id, debt.to_user.id
-            amount = min(debt.amount, MAX_SEEDED_PAYMENT, MAX_WALLET_BALANCE - balances[payee])
-            settlement_id = uuid4()
-            settled_at = now + timedelta(microseconds=2 * len(payments) + 1)
-            if balances[payer] < amount:
-                record_entry(
-                    payer, "DEPOSIT", amount - balances[payer], amount, None,
-                    settled_at - timedelta(microseconds=1),
-                )
-            payments.append({
-                "id": settlement_id,
-                "group_id": group_id,
-                "payer_user_id": payer,
-                "payee_user_id": payee,
-                "amount": amount,
-                "note": "Benchmark settlement",
-                "settled_at": settled_at,
-            })
-            record_entry(payer, "SETTLEMENT_OUT", amount, balances[payer] - amount, settlement_id, settled_at)
-            record_entry(payee, "SETTLEMENT_IN", amount, balances[payee] + amount, settlement_id, settled_at)
+    debts = _benchmark_debts(connection, [group_id for group_id, _ in groups])
+    for group_id, members in groups:
+        eligible = [
+            (payer, payee, amount) for payer, payee, amount in debts[group_id]
+            if payer in members and payee in members and balances[payee] < MAX_WALLET_BALANCE
+        ]
+        if not eligible:
+            continue
+        payer, payee, debt = rng.choice(eligible)
+        amount = min(debt, MAX_SEEDED_PAYMENT, MAX_WALLET_BALANCE - balances[payee])
+        settlement_id = uuid4()
+        settled_at = now + timedelta(microseconds=2 * len(payments) + 1)
+        if balances[payer] < amount:
+            record_entry(
+                payer, "DEPOSIT", amount - balances[payer], amount, None,
+                settled_at - timedelta(microseconds=1),
+            )
+        payments.append({
+            "id": settlement_id,
+            "group_id": group_id,
+            "payer_user_id": payer,
+            "payee_user_id": payee,
+            "amount": amount,
+            "note": "Benchmark settlement",
+            "settled_at": settled_at,
+        })
+        record_entry(payer, "SETTLEMENT_OUT", amount, balances[payer] - amount, settlement_id, settled_at)
+        record_entry(payee, "SETTLEMENT_IN", amount, balances[payee] + amount, settlement_id, settled_at)
 
     if payments:
         connection.execute(insert(Settlement), payments)
@@ -250,45 +280,83 @@ def seed_expenses(
     month_windows = _expense_month_windows(datetime.now(timezone.utc))
     copy_groups = [(group_id.hex, [user_id.hex for user_id in members]) for group_id, members in eligible_groups]
     expense_prefix, split_prefix = _record_id_prefix(), _record_id_prefix()
-    with connection.connection.cursor() as cursor:
-        for batch in _batch_ranges(count, batch_size):
-            with StringIO() as expenses, StringIO() as splits:
-                expense_rows, split_rows = writer(expenses), writer(splits)
-                for index in batch:
-                    group_id, members = rng.choice(copy_groups)
-                    payer_id, participant_id = rng.sample(members, 2)
-                    expense_id = f"{expense_prefix + index:032x}"
-                    amount, payer_share, participant_share = _expense_amounts(
-                        rng.randrange(100_000, 100_000_000)
-                    )
-                    month_start, month_seconds = month_windows[index % len(month_windows)]
-                    expense_date = month_start + timedelta(seconds=rng.randrange(month_seconds))
-                    expense_rows.writerow((
-                        expense_id, group_id, payer_id, payer_id, rng.choice(category_ids),
-                        f"Benchmark expense {index + 1}", amount, "EQUAL", expense_date,
-                    ))
-                    split_id = split_prefix + index * 2
-                    split_rows.writerow(
-                        (f"{split_id:032x}", expense_id, payer_id, payer_share)
-                    )
-                    split_rows.writerow(
-                        (f"{split_id + 1:032x}", expense_id, participant_id, participant_share)
-                    )
-                expenses.seek(0)
-                splits.seek(0)
-                cursor.copy_expert(EXPENSE_COPY, expenses)
-                # Giữ số dòng phần chia trong mỗi lệnh COPY không vượt quá cỡ lô.
-                for split_range in _batch_ranges(len(batch) * 2, batch_size):
-                    with StringIO() as split_batch:
-                        split_batch.writelines(
-                            splits.readline()
-                            for _ in split_range
-                        )
-                        split_batch.seek(0)
-                        cursor.copy_expert(SPLIT_COPY, split_batch)
+
+    def prepare_batch(batch: range) -> tuple[StringIO, StringIO, StringIO]:
+        # All fields are generated identifiers, numbers, timestamps or fixed ASCII labels.
+        expenses, payer_rows, participant_rows = StringIO(), StringIO(), StringIO()
+        for index in batch:
+            group_id, members = rng.choice(copy_groups)
+            payer_id, participant_id = rng.sample(members, 2)
+            expense_id = f"{expense_prefix + index:032x}"
+            amount, payer_share, participant_share = _expense_amounts(rng.randrange(100_000, 100_000_000))
+            month_start, month_seconds = month_windows[index % len(month_windows)]
+            expense_date = month_start + timedelta(seconds=rng.randrange(month_seconds))
+            expenses.write(
+                f"{expense_id},{group_id},{payer_id},{payer_id},{rng.choice(category_ids)},"
+                f"Benchmark expense {index + 1},{amount},EQUAL,{expense_date}\n"
+            )
+            # The two contiguous ID ranges follow the order of the two split COPY calls.
+            split_id = split_prefix + batch.start + index
+            payer_rows.write(f"{split_id:032x},{expense_id},{payer_id},{payer_share}\n")
+            participant_rows.write(
+                f"{split_id + len(batch):032x},{expense_id},{participant_id},{participant_share}\n"
+            )
+        return expenses, payer_rows, participant_rows
+
+    # Keep one batch ahead while PostgreSQL processes COPY on the caller's connection.
+    batches = _batch_ranges(count, batch_size)
+    with ThreadPoolExecutor(max_workers=1) as producer, connection.connection.cursor() as cursor:
+        batch = next(batches, None)
+        if batch is not None:
+            pending = producer.submit(prepare_batch, batch)
+        while batch is not None:
+            buffers = pending.result()
+            following = next(batches, None)
+            if following is not None:
+                pending = producer.submit(prepare_batch, following)
+            for command, stream in zip((EXPENSE_COPY, SPLIT_COPY, SPLIT_COPY), buffers, strict=True):
+                stream.seek(0)
+                cursor.copy_expert(command, stream, size=256 * 1024)
             if progress is not None:
                 progress(batch.stop, count)
+            batch = following
     return _seed_settlements(connection, eligible_groups, rng)
+
+
+@contextmanager
+def _bulk_foreign_keys(connection: Connection) -> Iterator[None]:
+    """Only used inside the CLI transaction. Any failure rolls back DDL and COPY together."""
+    expected = {
+        (model.__tablename__, fk.name)
+        for model in (Expense, ExpenseSplit)
+        for fk in model.__table__.foreign_key_constraints
+    }
+    with connection.connection.cursor() as cursor:
+        cursor.execute("LOCK TABLE expenses, expense_splits IN ACCESS EXCLUSIVE MODE NOWAIT")
+        cursor.execute("SELECT EXISTS (SELECT FROM expenses) OR EXISTS (SELECT FROM expense_splits)")
+        if cursor.fetchone()[0]:
+            raise ValueError("--bulk-validate-fks requires empty expenses and expense_splits tables.")
+
+        # Preserve the database's actual ON DELETE actions and constraint definitions.
+        cursor.execute("""
+            SELECT rel.relname, fk.conname, pg_get_constraintdef(fk.oid)
+            FROM pg_constraint AS fk JOIN pg_class AS rel ON rel.oid = fk.conrelid
+            WHERE fk.conrelid IN ('expenses'::regclass, 'expense_splits'::regclass)
+              AND fk.contype = 'f' AND fk.convalidated
+            ORDER BY rel.relname, fk.conname
+        """)
+        definitions = cursor.fetchall()
+        if {(table, name) for table, name, _ in definitions} != expected:
+            raise ValueError("Unexpected foreign keys. Check the benchmark database migrations.")
+        for table, name, _ in definitions:
+            cursor.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
+                sql.Identifier(table), sql.Identifier(name),
+            ))
+        yield
+        for table, name, definition in definitions:
+            cursor.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(
+                sql.Identifier(table), sql.Identifier(name), sql.SQL(definition),
+            ))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -305,10 +373,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with engine.begin() as connection:
-            payment_count, ledger_count = seed_expenses(
-                connection, args.count, args.batch_size, seed_base=args.seed_base,
-                progress=log_progress,
-            )
+            with _bulk_foreign_keys(connection) if args.bulk_validate_fks else nullcontext():
+                payment_count, ledger_count = seed_expenses(
+                    connection, args.count, args.batch_size, seed_base=args.seed_base,
+                    progress=log_progress,
+                )
     except ValueError as error:
         print(f"Error: {error}")
         return 1
